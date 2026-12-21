@@ -25,9 +25,20 @@ jobs:
       - uses: android-actions/setup-android@v3
 
       - name: Install SDK packages
+        env:
+          # cmdline-tools 的版本号解析把 JDK 25 误判为低于 17，需显式跳过检查（与本地实测一致）。
+          SKIP_JDK_VERSION_CHECK: '1'
         run: |
+          # runner 预装的 cmdline-tools 可能较旧、不认识 Android 37.2；显式升级到最新版。
+          sdkmanager --install "cmdline-tools;latest" || true
+          LATEST_BIN="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin"
+          if [ -x "$LATEST_BIN/sdkmanager" ]; then
+            echo "$LATEST_BIN" >> "$GITHUB_PATH"
+            export PATH="$LATEST_BIN:$PATH"
+          fi
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "platforms;android-37.2" "build-tools;37.0.0"
+          sdkmanager --list_installed | grep -E "platforms;android-37.2|build-tools;37.0.0"
 
       - name: Derive version from tag
         id: version
