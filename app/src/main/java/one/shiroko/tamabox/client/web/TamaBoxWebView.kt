@@ -102,7 +102,11 @@ class TamaBoxWebView(context: Context, private val host: WebHost) : WebView(cont
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 // addDocumentStartJavaScript 不可用时的兜底（可能略晚于页面脚本，仅影响铃铛闪现）。
-                runCatching { view.evaluateJavascript(DESKTOP_FLAG_JS, null) }
+                try {
+                    view.evaluateJavascript(DESKTOP_FLAG_JS, null)
+                } catch (_: Exception) {
+                    // 页面尚未就绪时忽略
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -156,7 +160,11 @@ class TamaBoxWebView(context: Context, private val host: WebHost) : WebView(cont
             WebViewCompat.addDocumentStartJavaScript(this, script, setOf(origin))
         }.isSuccess
         if (!added) {
-            runCatching { WebViewCompat.addDocumentStartJavaScript(this, script, setOf("*")) }
+            try {
+                WebViewCompat.addDocumentStartJavaScript(this, script, setOf("*"))
+            } catch (_: Exception) {
+                // 兜底也失败时页面仍可正常使用，仅少一层注入
+            }
         }
     }
 
@@ -176,9 +184,11 @@ class TamaBoxWebView(context: Context, private val host: WebHost) : WebView(cont
                 true
             }
             "intent" -> {
-                runCatching {
+                try {
                     val intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
                     context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (_: Exception) {
+                    // 无效 intent 或目标应用不存在时忽略
                 }
                 true
             }

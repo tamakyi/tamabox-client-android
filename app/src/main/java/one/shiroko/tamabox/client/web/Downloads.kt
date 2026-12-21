@@ -121,7 +121,11 @@ object Downloads {
             resolver.update(uri, done, null, null)
             true
         } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
+            try {
+                resolver.delete(uri, null, null)
+            } catch (_: Exception) {
+                // 清理失败不影响主流程
+            }
             false
         }
     }

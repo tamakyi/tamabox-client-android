@@ -685,16 +685,20 @@ private fun decodeQr(base64: String): ImageBitmap? = runCatching {
 
 private fun openScanUrl(context: Context, url: String) {
     if (url.isEmpty()) return
-    runCatching {
+    try {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: Exception) {
+        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
     }
 }
 
 private fun copyScanUrl(context: Context, url: String) {
     if (url.isEmpty()) return
-    runCatching {
+    try {
         val cm = context.getSystemService(ClipboardManager::class.java)
         cm?.setPrimaryClip(ClipData.newPlainText("TamaBox 授权链接", url))
         Toast.makeText(context, "已复制确认页链接", Toast.LENGTH_SHORT).show()
+    } catch (_: Exception) {
+        Toast.makeText(context, "复制失败", Toast.LENGTH_SHORT).show()
     }
 }

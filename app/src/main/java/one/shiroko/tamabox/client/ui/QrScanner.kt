@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,7 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -108,13 +107,15 @@ fun QrScannerScreen(onScanned: (String) -> Unit, onClose: () -> Unit) {
                 )
                 Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }) { Text("授予相机权限") }
                 TextButton(onClick = {
-                    runCatching {
+                    try {
                         context.startActivity(
                             Intent(
                                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                 Uri.parse("package:${context.packageName}"),
                             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
+                    } catch (_: Exception) {
+                        // 系统设置页不可用时忽略
                     }
                 }) { Text("打开应用设置", color = Color.White) }
             }
@@ -159,14 +160,13 @@ private fun CameraQrPreview(onScanned: (String) -> Unit) {
         val future = ProcessCameraProvider.getInstance(context)
         var provider: ProcessCameraProvider? = null
         val listener = Runnable {
-            runCatching {
+            try {
                 provider = future.get()
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .setTargetResolution(Size(1280, 720))
                     .build()
                 var lastTry = 0L
                 analysis.setAnalyzer(executor) { image ->
@@ -190,11 +190,17 @@ private fun CameraQrPreview(onScanned: (String) -> Unit) {
                     preview,
                     analysis,
                 )
+            } catch (_: Exception) {
+                // 相机初始化失败（权限变更/被系统占用等），页面仍可通过关闭按钮退出
             }
         }
         future.addListener(listener, ContextCompat.getMainExecutor(context))
         onDispose {
-            runCatching { provider?.unbindAll() }
+            try {
+                provider?.unbindAll()
+            } catch (_: Exception) {
+                // 页面销毁时相机可能已释放，忽略
+            }
             executor.shutdown()
         }
     }
