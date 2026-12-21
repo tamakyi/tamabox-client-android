@@ -21,6 +21,9 @@
 #   KEY_PASSWORD         密钥密码（不设则与库密码相同）
 #   KEY_ALIAS            密钥别名（默认 tamabox）
 #   KEY_VALIDITY         有效期天数（默认 10000）
+#   KEY_ALG              签名算法：RSA（默认）或 EC
+#   KEY_SIZE             RSA 密钥位数（默认 4096；平台也支持 8192/16384，但工具链兼容性与签名速度折中考虑 4096）
+#   KEY_CURVE            EC 曲线（默认 secp256r1，即 NIST P-256；可选 secp384r1 / secp521r1）
 #
 # 安全提示：
 #   - 生成的 .jks 与 keystore.properties 已被 .gitignore 排除，不会进仓库。
@@ -94,6 +97,9 @@ fi
 # ── 读取密码 ────────────────────────────────────────────────────────
 ALIAS="${KEY_ALIAS:-tamabox}"
 VALIDITY="${KEY_VALIDITY:-10000}"
+ALG="$(echo "${KEY_ALG:-RSA}" | tr '[:lower:]' '[:upper:]')"
+SIZE="${KEY_SIZE:-4096}"
+CURVE="${KEY_CURVE:-secp256r1}"
 
 read_secret() {
   local prompt="$1" var="$2" value
@@ -120,11 +126,17 @@ if [[ ! -f "$OUT" || "$FORCE" == 1 ]]; then
   if [[ -f "$OUT" ]]; then
     echo "警告：将覆盖已有 keystore：$OUT" >&2
   fi
-  echo "正在生成 keystore（RSA 4096，有效期 $VALIDITY 天）..."
+  if [[ "$ALG" == "EC" ]]; then
+    echo "正在生成 keystore（EC $CURVE，有效期 $VALIDITY 天）..."
+    KEY_ARGS=(-keyalg EC -groupname "$CURVE")
+  else
+    echo "正在生成 keystore（RSA $SIZE，有效期 $VALIDITY 天）..."
+    KEY_ARGS=(-keyalg RSA -keysize "$SIZE")
+  fi
   "$KEYTOOL" -genkeypair \
     -keystore "$KEYTOOL_ARG" \
     -alias "$ALIAS" \
-    -keyalg RSA -keysize 4096 \
+    "${KEY_ARGS[@]}" \
     -validity "$VALIDITY" \
     -storepass "$KEYSTORE_PASSWORD" \
     -keypass "$KEY_PASSWORD" \
