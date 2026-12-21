@@ -129,6 +129,40 @@ app/src/main/java/one/shiroko/tamabox/client/
 
 `local.properties` 写 `sdk.dir=...`，不入库。
 
+## 发布签名准备（GitHub Actions）
+
+Release 构建需要签名密钥，通过 4 个 GitHub 仓库 secrets 注入（**不会从 Gitea 同步**，需在 GitHub 仓库单独配置）。
+用 `scripts/gen-release-keystore.sh` 一次生成 keystore 并导出全部所需值：
+
+```bash
+# 仓库根目录执行，交互式输入密码（Git Bash / Linux / macOS 均可）
+./scripts/gen-release-keystore.sh
+
+# 已有 keystore 时只导出（不会覆盖，避免误换签名）
+./scripts/gen-release-keystore.sh ./release-keystore/tamabox-release.jks
+
+# 非交互式（密码走环境变量，注意不要写进脚本或提交）
+KEYSTORE_PASSWORD='...' KEY_PASSWORD='...' KEY_ALIAS='tamabox' \
+  ./scripts/gen-release-keystore.sh ./release-keystore/tamabox-release.jks
+```
+
+脚本会输出 4 个 secrets 的值，在 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret** 逐项添加：
+
+| Secret | 说明 |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | keystore 的 Base64 文本（脚本自动 `base64 -w0` 等价输出） |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore 库密码 |
+| `ANDROID_KEY_ALIAS` | 密钥别名（默认 `tamabox`） |
+| `ANDROID_KEY_PASSWORD` | 密钥密码 |
+
+另外脚本会输出 SHA-256 证书指纹，填到服务端 `conf/app.ini` 的 `[client] android_cert_fingerprints`
+（无冒号格式即可），否则 Android App Links 验证不过、`https://...` 链接不会自动打开客户端。
+
+**重要**：
+- `*.jks` / `keystore.properties` 已被 `.gitignore` 排除，不会进仓库；但请把 keystore **离线备份**一份。
+- 签名证书一旦发布就绝不能更换，否则老用户无法升级（只能卸载重装、数据全丢）。
+- Gitea 只作代码存储，CI 在 GitHub 跑；Gitea 上配的 secrets 不会同步到 GitHub，两边独立。
+
 ## 服务端配合（已完成的服务端改动）
 
 - `GET /api/v1/client/version?platform=android`（或 UA 含 `TamaBoxClient/` + `Android`）
