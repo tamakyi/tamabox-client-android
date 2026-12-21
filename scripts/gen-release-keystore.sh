@@ -16,6 +16,7 @@
 # 可选环境变量：
 #   KEYTOOL              keytool 可执行文件路径（找不到时手动指定）
 #   JAVA_HOME            JDK 根目录（会尝试 $JAVA_HOME/bin/keytool）
+#                        WSL 里没装 Java 时，脚本会自动探测 /mnt/c 下的常见 Windows JDK
 #   KEYSTORE_PASSWORD    keystore 库密码（不设则交互式提示）
 #   KEY_PASSWORD         密钥密码（不设则与库密码相同）
 #   KEY_ALIAS            密钥别名（默认 tamabox）
@@ -60,10 +61,35 @@ if [[ -z "$KEYTOOL" ]]; then
   fi
 fi
 if [[ -z "$KEYTOOL" || ! -x "$KEYTOOL" ]]; then
+  # WSL 里通常没装 Linux 版 Java，但能直接执行 Windows 的 keytool.exe。
+  # 探测 /mnt/c 下常见 JDK 安装位置（只取匹配到的第一个）。
+  for candidate in \
+    /mnt/c/Program\ Files/Java/*/bin/keytool.exe \
+    /mnt/c/Program\ Files/Eclipse\ Adoptium/*/bin/keytool.exe \
+    /mnt/c/OtherFiles/jdk-*/bin/keytool.exe \
+    /mnt/c/Users/*/scoop/apps/*/current/bin/keytool.exe; do
+    if [[ -x "$candidate" ]]; then
+      KEYTOOL="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$KEYTOOL" || ! -x "$KEYTOOL" ]]; then
   echo "错误：找不到 keytool。请设置 JAVA_HOME，或用 KEYTOOL=/path/to/keytool 指定。" >&2
   exit 1
 fi
 echo "keytool: $KEYTOOL"
+
+# Windows 版 keytool.exe 在 WSL 里不能直接吃 POSIX 路径（/tmp/x 会被当成 \tmp\x），
+# 需要用 wslpath -w 转成 UNC/Windows 路径。检测依据：路径以 /mnt/ 开头或后缀 .exe。
+KEYTOOL_ARG="$OUT"
+if [[ "$KEYTOOL" == *.exe ]] && command -v wslpath >/dev/null 2>&1; then
+  WIN_DIR="$(wslpath -w "$(dirname "$OUT")" 2>/dev/null || true)"
+  WIN_BASE="$(basename "$OUT")"
+  if [[ -n "$WIN_DIR" ]]; then
+    KEYTOOL_ARG="$WIN_DIR\\$WIN_BASE"
+  fi
+fi
 
 # ── 读取密码 ────────────────────────────────────────────────────────
 ALIAS="${KEY_ALIAS:-tamabox}"
@@ -96,7 +122,7 @@ if [[ ! -f "$OUT" || "$FORCE" == 1 ]]; then
   fi
   echo "正在生成 keystore（RSA 4096，有效期 $VALIDITY 天）..."
   "$KEYTOOL" -genkeypair \
-    -keystore "$OUT" \
+    -keystore "$KEYTOOL_ARG" \
     -alias "$ALIAS" \
     -keyalg RSA -keysize 4096 \
     -validity "$VALIDITY" \
@@ -119,7 +145,7 @@ fi
 # ── 导出 Base64 与指纹 ─────────────────────────────────────────────
 B64="$(base64 "$OUT" | tr -d '\r\n')"
 
-RAW_FP="$("$KEYTOOL" -list -v -keystore "$OUT" -storepass "$KEYSTORE_PASSWORD" -alias "$ALIAS" 2>/dev/null \
+RAW_FP="$("$KEYTOOL" -list -v -keystore "$KEYTOOL_ARG" -storepass "$KEYSTORE_PASSWORD" -alias "$ALIAS" 2>/dev/null \
   | grep -i 'SHA256:' | head -1 | sed 's/.*SHA256:[[:space:]]*//' | tr -d '\r')"
 if [[ -z "$RAW_FP" ]]; then
   echo "错误：无法从 keystore 读取 SHA-256 指纹（别名 $ALIAS 是否正确？）。" >&2

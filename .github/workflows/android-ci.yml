@@ -22,6 +22,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - uses: android-actions/setup-android@v3
+        with:
+          # 默认的 'tools platform-tools' 里的 tools 包已从新版 SDK 仓库移除，
+          # 会导致 sdkmanager 退出码 1；留空让下面的步骤按需安装。
+          packages: ''
 
       - name: Install SDK packages
         env:
