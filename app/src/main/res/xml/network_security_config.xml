@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 正式包禁止明文流量：站点地址规则本就要求非回环必须 https（与桌面端 validateServerURL 一致）。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

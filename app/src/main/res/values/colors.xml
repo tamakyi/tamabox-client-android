@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 自适应图标底色：暖桃色浅底，和 momoko 的发色呼应，白衣服也不会融进背景。 -->
+    <color name="ic_launcher_background">#FFFDEBE3</color>
+</resources>
