@@ -41,6 +41,22 @@ data class UpdateSnapshot(
     }
 }
 
+/** APK 完整性校验结论。UNAVAILABLE 表示拿不到可信的期望哈希，必须按失败处理。 */
+internal enum class ChecksumVerdict { OK, MISMATCH, UNAVAILABLE }
+
+/**
+ * 纯函数：比较服务端下发的期望 SHA-256 与实际下载内容的哈希。
+ * 期望值为空或不是 64 位十六进制时一律 UNAVAILABLE —— 调用方必须 fail-closed，
+ * 绝不能因为「取校验文件失败」就静默安装未校验的 APK（直连路径曾踩过这个坑）。
+ */
+internal fun verifySha256(expected: String?, actualHex: String): ChecksumVerdict {
+    val exp = expected?.trim()?.lowercase()
+    if (exp.isNullOrEmpty() || exp.length != 64 || exp.any { it !in '0'..'9' && it !in 'a'..'f' }) {
+        return ChecksumVerdict.UNAVAILABLE
+    }
+    return if (exp == actualHex.trim().lowercase()) ChecksumVerdict.OK else ChecksumVerdict.MISMATCH
+}
+
 /**
  * 应用内更新下载器（骨架）：
  * 复用桌面端 download.go 的镜像回退 + 强制 SHA-256 思路，安装环节换成 APK + FileProvider。
@@ -106,15 +122,18 @@ class UpdateManager(
         if (spec.checksumUrl.isNotEmpty()) {
             onProgress(UpdateSnapshot(state = UpdateSnapshot.STATE_VERIFYING, version = version, message = "正在校验安装包…"))
             val expected = runCatching { fetchExpectedSha256(spec.checksumUrl) }.getOrNull()
-            if (!expected.isNullOrEmpty()) {
-                if (!expected.equals(outcome.sha256Hex, ignoreCase = true)) {
+            when (verifySha256(expected, outcome.sha256Hex)) {
+                ChecksumVerdict.OK -> verified = true
+                ChecksumVerdict.MISMATCH -> {
                     finalFile.delete()
                     return@withContext Result.failure(IllegalStateException("安装包 SHA-256 校验失败，已删除下载文件"))
                 }
-                verified = true
-            } else if (outcome.mirrorUsed) {
-                finalFile.delete()
-                return@withContext Result.failure(IllegalStateException("使用加速镜像下载时无法获取校验文件，已取消安装"))
+                ChecksumVerdict.UNAVAILABLE -> {
+                    // 配了校验地址却拿不到期望哈希：无论直连还是镜像，一律 fail-closed。
+                    // 不能因为「取校验文件失败」就静默安装未校验的 APK。
+                    finalFile.delete()
+                    return@withContext Result.failure(IllegalStateException("无法获取校验文件，已取消安装（不安装未校验的安装包）"))
+                }
             }
         }
         onProgress(
