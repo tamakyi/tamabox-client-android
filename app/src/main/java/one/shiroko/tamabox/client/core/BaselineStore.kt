@@ -72,4 +72,21 @@ object Prefs {
     fun setUpdateNoticeState(context: Context, state: String) {
         prefs(context).edit().putString("update_notice_state", state).apply()
     }
+
+    // ── 回答 / 私聊草稿（按站点与题目/会话隔离，本地明文保存以便异常退出后恢复） ──
+    private const val KEY_DRAFT_PREFIX = "draft_"
+
+    fun draft(context: Context, key: String): String =
+        prefs(context).getString(KEY_DRAFT_PREFIX + key, "") ?: ""
+
+    fun setDraft(context: Context, key: String, text: String) {
+        val editor = prefs(context).edit()
+        if (text.isEmpty()) editor.remove(KEY_DRAFT_PREFIX + key)
+        else editor.putString(KEY_DRAFT_PREFIX + key, text.take(20_000))
+        editor.apply()
+    }
+
+    fun clearDraft(context: Context, key: String) {
+        prefs(context).edit().remove(KEY_DRAFT_PREFIX + key).apply()
+    }
 }

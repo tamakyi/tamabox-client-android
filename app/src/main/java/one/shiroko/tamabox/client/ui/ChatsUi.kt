@@ -45,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import one.shiroko.tamabox.client.core.ChatMessage
 import one.shiroko.tamabox.client.core.ConversationListItem
+import one.shiroko.tamabox.client.core.Prefs
 
 @Composable
 fun ChatsScreen(c: AppController) {
@@ -148,10 +150,12 @@ private fun ChatCard(c: AppController, item: ConversationListItem) {
 @Composable
 fun ChatDetailScreen(c: AppController) {
     val token = (c.screen as? Screen.ChatDetail)?.token ?: c.chatToken
+    val context = LocalContext.current
+    val draftKey = "chat_${c.activeId}_$token"
     val focus = LocalFocusManager.current
     val listState = rememberLazyListState()
     var confirmDelete by remember { mutableStateOf(false) }
-    var text by rememberSaveable(token) { mutableStateOf("") }
+    var text by rememberSaveable(token) { mutableStateOf(Prefs.draft(context, draftKey)) }
     var imageUri by remember(token) { mutableStateOf<Uri?>(null) }
     var pendingSend by remember { mutableStateOf(false) }
     var beforeCount by remember { mutableStateOf(0) }
@@ -171,6 +175,7 @@ fun ChatDetailScreen(c: AppController) {
             if ((c.chat?.messages?.size ?: 0) > beforeCount) {
                 text = ""
                 imageUri = null
+                Prefs.clearDraft(context, draftKey)
             }
         }
     }
@@ -267,7 +272,12 @@ fun ChatDetailScreen(c: AppController) {
                     }
                     OutlinedTextField(
                         value = text,
-                        onValueChange = { if (limit <= 0 || it.length <= limit) text = it },
+                        onValueChange = {
+                            if (limit <= 0 || it.length <= limit) {
+                                text = it
+                                Prefs.setDraft(context, draftKey, it)
+                            }
+                        },
                         placeholder = { Text("发消息…", style = MaterialTheme.typography.bodyMedium) },
                         modifier = Modifier.weight(1f),
                         maxLines = 4,

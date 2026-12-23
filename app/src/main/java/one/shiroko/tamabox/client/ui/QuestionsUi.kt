@@ -54,11 +54,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import one.shiroko.tamabox.client.core.Prefs
 import one.shiroko.tamabox.client.core.QuestionListItem
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -73,9 +75,15 @@ fun QuestionsScreen(c: AppController) {
     Column(Modifier.fillMaxSize()) {
         val total = c.questionStats?.total
         val unread = c.questionStats?.unread
+        val statusFiltered = c.questionStatus.isNotBlank()
         AppTopBar(
             "提问箱",
-            subtitle = if (total != null) "共 $total 条 · 未读 ${unread ?: 0}" else null,
+            subtitle = when {
+                total == null -> null
+                hasExtraFilters || statusFiltered || c.questionQuery.isNotBlank() ->
+                    "筛选中 · 当前 ${c.questions.size}${if (c.questionsHasMore) "+" else ""} 条 · 全部 $total 条"
+                else -> "共 $total 条 · 未读 ${unread ?: 0}"
+            },
         ) {
             IconButton(onClick = { c.loadQuestions(true) }, enabled = !c.questionsLoading) {
                 if (c.questionsLoading) {
@@ -107,7 +115,10 @@ fun QuestionsScreen(c: AppController) {
                     },
                     trailingIcon = if (c.questionQuery.isNotEmpty()) {
                         {
-                            IconButton(onClick = { c.updateQuestionQuery("") }) {
+                            IconButton(onClick = {
+                                c.updateQuestionQuery("")
+                                if (c.questionsLoaded) c.loadQuestions(true)
+                            }) {
                                 Icon(AppIcons.Close, contentDescription = "清空搜索", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                             }
                         }
@@ -341,9 +352,11 @@ private fun QuestionCard(c: AppController, item: QuestionListItem) {
 
 @Composable
 fun QuestionDetailScreen(c: AppController, id: Long) {
+    val context = LocalContext.current
+    val draftKey = "answer_${c.activeId}_$id"
     var confirmDelete by remember { mutableStateOf(false) }
     var editing by rememberSaveable(id) { mutableStateOf(false) }
-    var answerText by rememberSaveable(id) { mutableStateOf("") }
+    var answerText by rememberSaveable(id) { mutableStateOf(Prefs.draft(context, draftKey)) }
     var answerImage by remember(id) { mutableStateOf<Uri?>(null) }
     var pendingMainSubmit by remember(id) { mutableStateOf(false) }
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> answerImage = uri }
@@ -357,6 +370,7 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
             editing = false
             answerText = ""
             answerImage = null
+            Prefs.clearDraft(context, draftKey)
         }
     }
     Column(Modifier.fillMaxSize()) {
@@ -435,7 +449,7 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SectionTitle("回答", Modifier.weight(1f))
                         TextButton(onClick = {
-                            answerText = q.answer
+                            answerText = Prefs.draft(context, draftKey).ifBlank { q.answer }
                             answerImage = null
                             editing = true
                         }) { Text(if (editing) "编辑中" else "编辑回答") }
@@ -461,7 +475,7 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                     Text("还没有回答这条提问。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(
                         onClick = {
-                            answerText = ""
+                            answerText = Prefs.draft(context, draftKey)
                             answerImage = null
                             editing = true
                         },
@@ -475,7 +489,10 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                     SectionTitle(if (q.isAnswered) "修改回答" else "写回答")
                     OutlinedTextField(
                         value = answerText,
-                        onValueChange = { answerText = it },
+                        onValueChange = {
+                            answerText = it
+                            Prefs.setDraft(context, draftKey, it)
+                        },
                         placeholder = { Text("输入回答内容，支持 Markdown…", style = MaterialTheme.typography.bodyMedium) },
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 5,
@@ -521,10 +538,7 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                         TextButton(
                             onClick = {
                                 editing = false
-                                if (!q.isAnswered) {
-                                    answerText = ""
-                                    answerImage = null
-                                }
+                                answerImage = null
                             },
                             enabled = !c.answering,
                         ) { Text("取消") }
@@ -544,14 +558,16 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                 SectionTitle("追问（${q.followUps.size}${if (q.followUpLimit > 0) " / ${q.followUpLimit}" else ""}）")
                 q.followUps.forEach { f ->
                     key(f.id) {
+                        val fuDraftKey = "followup_${c.activeId}_${q.id}_${f.id}"
                         var fuOpen by rememberSaveable(q.id, f.id) { mutableStateOf(false) }
-                        var fuAnswer by rememberSaveable(q.id, f.id) { mutableStateOf("") }
+                        var fuAnswer by rememberSaveable(q.id, f.id) { mutableStateOf(Prefs.draft(context, fuDraftKey)) }
                         var pendingFollowUp by remember(q.id, f.id) { mutableStateOf(false) }
                         LaunchedEffect(c.answerSuccessTick) {
                             if (c.answerSuccessTick > 0 && pendingFollowUp) {
                                 pendingFollowUp = false
                                 fuOpen = false
                                 fuAnswer = ""
+                                Prefs.clearDraft(context, fuDraftKey)
                             }
                         }
                         TCard {
@@ -573,7 +589,10 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                             } else {
                                 OutlinedTextField(
                                     value = fuAnswer,
-                                    onValueChange = { fuAnswer = it },
+                                    onValueChange = {
+                                        fuAnswer = it
+                                        Prefs.setDraft(context, fuDraftKey, it)
+                                    },
                                     placeholder = { Text("输入追问回答…", style = MaterialTheme.typography.bodyMedium) },
                                     modifier = Modifier.fillMaxWidth(),
                                     minLines = 3,
@@ -587,7 +606,6 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                                     TextButton(
                                         onClick = {
                                             fuOpen = false
-                                            fuAnswer = ""
                                         },
                                         enabled = !c.answering,
                                     ) { Text("取消") }

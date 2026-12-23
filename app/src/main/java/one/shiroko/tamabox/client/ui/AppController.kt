@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -487,12 +488,22 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         val keyId = key.id
         scope.launch {
             try {
-                val p = withContext(Dispatchers.IO) { app.clientApi.profile(key.server, key.token) }
+                // 资料与首页提问并行请求，缩短首屏等待；用 runCatching 收住单个子任务异常，
+                // 避免 async 子任务异常提前取消父协程而跳过失效密钥处理。
+                val profileDeferred = async(Dispatchers.IO) {
+                    runCatching { app.clientApi.profile(key.server, key.token) }
+                }
+                val questionsDeferred = async(Dispatchers.IO) {
+                    runCatching {
+                        app.clientApi.listQuestions(
+                            key.server, key.token, QuestionListFilter(sort = questionSort, limit = 30),
+                        )
+                    }
+                }
+                val p = profileDeferred.await().getOrThrow()
                 if (!isCurrent(key)) return@launch
                 profile = p
-                val page = withContext(Dispatchers.IO) {
-                    app.clientApi.listQuestions(key.server, key.token, QuestionListFilter(sort = questionSort, limit = 30))
-                }
+                val page = questionsDeferred.await().getOrThrow()
                 if (!isCurrent(key)) return@launch
                 questions = page.items
                 questionsCursor = page.nextCursor
