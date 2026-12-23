@@ -13,11 +13,6 @@
     <!-- 扫码打开提问箱：没有相机的设备也能安装，只是无法使用扫码入口 -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
-    <!-- Android 9 及以下把网页下载/分享卡保存到公共「下载」目录需要；10+ 走 MediaStore/DownloadManager 无需权限 -->
-    <uses-permission
-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
-
     <application
         android:name=".TamaBoxApplication"
         android:allowBackup="false"

@@ -17,8 +17,8 @@ fun signingValue(env: String, prop: String): String? =
 val releaseStorePath = signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
 
 // 版本号可由 CI 通过 -PversionName=v1.2.3 -PversionCode=10203 注入，本地构建回落默认值。
-val releaseVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.0"
-val releaseVersionCode = (project.findProperty("versionCode") as String?)?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+val releaseVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.2"
+val releaseVersionCode = (project.findProperty("versionCode") as String?)?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 10002
 
 android {
     namespace = "one.shiroko.tamabox.client"
@@ -84,7 +84,6 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     debugImplementation("androidx.compose.ui:ui-tooling")
-    implementation("androidx.webkit:webkit:1.18.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")

@@ -1,6 +1,8 @@
 package one.shiroko.tamabox.client.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -12,15 +14,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
-import android.view.ViewGroup
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
 import android.widget.Toast
 import androidx.biometric.BiometricManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,28 +33,55 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import one.shiroko.tamabox.client.ClientInfo
 import one.shiroko.tamabox.client.TamaBoxApplication
+import one.shiroko.tamabox.client.core.ApiException
+import one.shiroko.tamabox.client.core.ChatMessage
+import one.shiroko.tamabox.client.core.ClientKeyFile
+import one.shiroko.tamabox.client.core.ClientKeyItem
+import one.shiroko.tamabox.client.core.ClientProfile
+import one.shiroko.tamabox.client.core.ClientSettings
+import one.shiroko.tamabox.client.core.ConversationDetail
+import one.shiroko.tamabox.client.core.ConversationListItem
+import one.shiroko.tamabox.client.core.ExploreData
+import one.shiroko.tamabox.client.core.ExportFiles
+import one.shiroko.tamabox.client.core.Insights
+import one.shiroko.tamabox.client.core.KeyFile
 import one.shiroko.tamabox.client.core.KeyFileException
 import one.shiroko.tamabox.client.core.KeyFiles
+import one.shiroko.tamabox.client.core.KeyInvalidException
 import one.shiroko.tamabox.client.core.Prefs
-import one.shiroko.tamabox.client.core.SessionBridge
+import one.shiroko.tamabox.client.core.QuestionDetail
+import one.shiroko.tamabox.client.core.QuestionListItem
+import one.shiroko.tamabox.client.core.QuestionListFilter
+import one.shiroko.tamabox.client.core.QuestionStats
 import one.shiroko.tamabox.client.core.UpdateManager
 import one.shiroko.tamabox.client.core.UpdateSnapshot
 import one.shiroko.tamabox.client.core.UpdateSpec
+import one.shiroko.tamabox.client.core.UploadImage
 import one.shiroko.tamabox.client.core.VersionStatus
+import one.shiroko.tamabox.client.core.VoteDetail
+import one.shiroko.tamabox.client.core.VoteResultsFormatter
+import one.shiroko.tamabox.client.core.VoteSummary
 import one.shiroko.tamabox.client.service.NotificationService
 import one.shiroko.tamabox.client.service.Notifications
-import one.shiroko.tamabox.client.web.Downloads
-import one.shiroko.tamabox.client.web.TamaBoxWebView
-import one.shiroko.tamabox.client.web.WebHost
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.util.UUID
+
+const val TAB_QUESTIONS = 0
+const val TAB_CHATS = 1
+const val TAB_VOTES = 2
+const val TAB_EXPLORE = 3
+const val TAB_ME = 4
 
 sealed interface Screen {
     data object Onboarding : Screen
-    data class WebLogin(val server: String) : Screen
-    data class Web(val url: String?) : Screen
-    data object Profiles : Screen
+    data object Main : Screen
+    data class QuestionDetail(val id: Long) : Screen
+    data class ChatDetail(val token: String) : Screen
+    data class VoteDetail(val id: Long) : Screen
+    data class VoteEdit(val id: Long) : Screen
+    data object Insights : Screen
     data object Settings : Screen
     data class Scan(val server: String) : Screen
     data class ShareAsk(val text: String, val imageUri: Uri?, val imageName: String) : Screen
@@ -72,19 +100,21 @@ data class ScanUiState(
 )
 
 /**
- * 应用控制器（Compose 状态 + 业务编排）：
- * - 站点登录：原生 fetchSession → CookieManager → WebView 加载站点；
- * - 三条登录路径（内嵌网页登录导出、.tbkey 导入、扫码授权）均已打通；
- * - 通知/更新/扫码轮询等长耗时操作放到 IO 线程，状态回到主线程。
+ * 应用控制器：原生 Compose + /api/v1/client/ JSON API。
+ * 所有业务数据都通过设备密钥 Bearer 直连服务端，不再创建 WebView、Cookie 或静态网页资源请求。
  */
-class AppController(private val context: Context, private val skipAutoOpen: Boolean = false) : WebHost {
+class AppController(private val context: Context, private val skipAutoOpen: Boolean = false) {
     private val app = context.applicationContext as TamaBoxApplication
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val backStack = ArrayDeque<Screen>()
 
+    // ── 通用状态 ────────────────────────────────────────────────────
     var screen by mutableStateOf<Screen>(
-        if (app.profiles.active() != null) Screen.Web(null) else Screen.Onboarding,
+        if (app.profiles.active() != null) Screen.Main else Screen.Onboarding,
     )
+        private set
+    var tab by mutableStateOf(TAB_QUESTIONS)
         private set
     var statusMessage by mutableStateOf("")
         private set
@@ -98,238 +128,1345 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         private set
     var updateMessage by mutableStateOf("")
         private set
-
-    /** 更新安装包下载进度（null 表示未在下载）。 */
     var updateSnapshot by mutableStateOf<UpdateSnapshot?>(null)
         private set
-
-    /** 安装包已下载并通过校验，可点击安装。 */
     var updateReady by mutableStateOf(false)
         private set
-
-    /** 是否有更新任务在进行（检查/下载），用于禁用按钮。 */
     var updateBusy by mutableStateOf(false)
         private set
     var backgroundListener by mutableStateOf(Prefs.backgroundListenerEnabled(context))
         private set
-
-    /** 锁屏隐藏通知内容（系统设置里对每个站点的独立渠道也可见）。 */
     var privacyLockScreen by mutableStateOf(Prefs.privacyLockScreenEnabled(context))
         private set
-
-    /** 应用锁：启动/从后台返回时需要指纹、人脸或锁屏密码。 */
     var appLockEnabled by mutableStateOf(Prefs.appLockEnabled(context))
         private set
-
-    /** 防截屏：FLAG_SECURE 阻止截屏/录屏并隐藏最近任务预览。 */
     var blockScreenshots by mutableStateOf(Prefs.blockScreenshotsEnabled(context))
         private set
-
-    /** 设备是否设置了可用的锁屏/生物识别（应用锁开关依赖它）。 */
     var biometricAvailable by mutableStateOf(false)
         private set
-
-    /** 当前是否处于锁定遮罩状态。 */
     var locked by mutableStateOf(false)
         private set
-
-    /** 解锁失败/取消时的提示。 */
     var unlockMessage by mutableStateOf("")
         private set
-
-    /** 分享提问时在站点选择页选中的站点 ID。 */
     var shareTargetId by mutableStateOf("")
         private set
-
-    /** 当前应用是否已忽略电池优化（系统省电不会限制后台连接）。 */
     var batteryOptimizationIgnored by mutableStateOf(false)
         private set
-
-    /** 系统通知权限/总开关是否允许发通知；被拒绝时提示去设置。 */
     var notificationsAllowed by mutableStateOf(true)
         private set
 
-    /** 正在用密钥换取 WebView 会话（冷启动/切换站点/重新登录时显示加载遮罩）。 */
-    var webLoading by mutableStateOf(false)
-        private set
-
-    /** 会话换取失败且不是密钥失效时的错误信息（Web 页显示重试）。 */
-    var webError by mutableStateOf("")
-        private set
-
-    private var webView: TamaBoxWebView? = null
-    private var allowedServer: String = ""
-    private var pendingUrl: String? = null
-    private var loadedUrl: String? = null
-    private var pickFileLauncher: ((Intent) -> Unit)? = null
     private var pickKeyFileLauncher: (() -> Unit)? = null
-    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
-    private var scanJob: Job? = null
-    private var storagePermissionRequester: ((String) -> Unit)? = null
-    private var pendingDownload: PendingDownload? = null
-    private var pendingBlob: PendingBlob? = null
     private var unlockRequester: (() -> Unit)? = null
     private var screenSecurityUpdater: (() -> Unit)? = null
-    private var qrReturnScreen: Screen? = null
-
-    /** 分享提问的待注入内容；imageFile 是同源临时地址提供的压缩图片。 */
-    private data class PendingShare(
-        val token: String,
-        val text: String,
-        val imageFile: File?,
-        val imageName: String,
-    )
-
-    @Volatile
-    private var pendingShare: PendingShare? = null
-    private var prefillSent = false
-
-    private data class PendingDownload(
-        val url: String,
-        val userAgent: String?,
-        val contentDisposition: String?,
-        val mimeType: String?,
-    )
-
-    private data class PendingBlob(val filename: String, val mimeType: String, val base64: String)
+    private var scanJob: Job? = null
 
     /** 扫码授权登录页状态；非 Scan 页面时为 null。 */
     var scanState by mutableStateOf<ScanUiState?>(null)
         private set
 
+    // ── 工作区状态 ──────────────────────────────────────────────────
+    var workspaceLoading by mutableStateOf(false)
+        private set
+    var workspaceError by mutableStateOf("")
+        private set
+    var profile by mutableStateOf<ClientProfile?>(null)
+        private set
+
+    var questions by mutableStateOf<List<QuestionListItem>>(emptyList())
+        private set
+    var questionStats by mutableStateOf<QuestionStats?>(null)
+        private set
+    var questionsLoading by mutableStateOf(false)
+        private set
+    var questionsLoaded by mutableStateOf(false)
+        private set
+    var questionsHasMore by mutableStateOf(false)
+        private set
+    private var questionsCursor = ""
+    var questionsError by mutableStateOf("")
+        private set
+    var questionQuery by mutableStateOf("")
+        private set
+    var questionStatus by mutableStateOf("")
+        private set
+    var questionType by mutableStateOf("")
+        private set
+    var questionRead by mutableStateOf("")
+        private set
+    var questionReported by mutableStateOf(false)
+        private set
+    var questionSort by mutableStateOf("latest")
+        private set
+
+    var question by mutableStateOf<QuestionDetail?>(null)
+        private set
+    var questionId by mutableStateOf(0L)
+        private set
+    var questionLoading by mutableStateOf(false)
+        private set
+    var questionError by mutableStateOf("")
+        private set
+    var answering by mutableStateOf(false)
+        private set
+    /** 每次回答/追问回答成功后自增，供详情页关闭编辑器并清空输入。 */
+    var answerSuccessTick by mutableStateOf(0)
+        private set
+
+    var chats by mutableStateOf<List<ConversationListItem>>(emptyList())
+        private set
+    var chatsLoading by mutableStateOf(false)
+        private set
+    var chatsLoaded by mutableStateOf(false)
+        private set
+    var chatsHasMore by mutableStateOf(false)
+        private set
+    var chatsTotal by mutableStateOf(0L)
+        private set
+    private var chatsCursor = ""
+    var chatsError by mutableStateOf("")
+        private set
+
+    var chat by mutableStateOf<ConversationDetail?>(null)
+        private set
+    var chatToken by mutableStateOf("")
+        private set
+    var chatLoading by mutableStateOf(false)
+        private set
+    var chatError by mutableStateOf("")
+        private set
+    var sendingChat by mutableStateOf(false)
+        private set
+
+    var votes by mutableStateOf<List<VoteSummary>>(emptyList())
+        private set
+    var votesLoading by mutableStateOf(false)
+        private set
+    var votesLoaded by mutableStateOf(false)
+        private set
+    var votesHasMore by mutableStateOf(false)
+        private set
+    private var votesCursor = ""
+    var votesError by mutableStateOf("")
+        private set
+    var voteFilter by mutableStateOf("")
+        private set
+
+    var vote by mutableStateOf<VoteDetail?>(null)
+        private set
+    var voteId by mutableStateOf(0L)
+        private set
+    var voteLoading by mutableStateOf(false)
+        private set
+    var voteError by mutableStateOf("")
+        private set
+    var voteResultsText by mutableStateOf("")
+        private set
+    var voteResultsJson by mutableStateOf<JSONObject?>(null)
+        private set
+    var voteResultsLoading by mutableStateOf(false)
+        private set
+    var editorVoteId by mutableStateOf(0L)
+        private set
+
+    var explore by mutableStateOf<ExploreData?>(null)
+        private set
+    var exploreLoading by mutableStateOf(false)
+        private set
+    var exploreLoaded by mutableStateOf(false)
+        private set
+    var exploreError by mutableStateOf("")
+        private set
+    var exploreQuery by mutableStateOf("")
+        private set
+    var exploreSort by mutableStateOf("latest")
+        private set
+    var explorePage by mutableStateOf(1)
+        private set
+    var exploreRandomLoading by mutableStateOf(false)
+        private set
+
+    var insights by mutableStateOf<Insights?>(null)
+        private set
+    var insightsLoading by mutableStateOf(false)
+        private set
+    var insightsError by mutableStateOf("")
+        private set
+    var insightsLoaded by mutableStateOf(false)
+        private set
+
+    var settings by mutableStateOf<ClientSettings?>(null)
+        private set
+    var settingsLoading by mutableStateOf(false)
+        private set
+    var settingsError by mutableStateOf("")
+        private set
+    var settingsLoaded by mutableStateOf(false)
+        private set
+    var clientKeys by mutableStateOf<List<ClientKeyItem>>(emptyList())
+        private set
+    var keysLoading by mutableStateOf(false)
+        private set
+    var totpSecret by mutableStateOf("")
+        private set
+    var totpUri by mutableStateOf("")
+        private set
+    var recoveryCodes by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    private var pendingFocusQuestionId: Long? = null
+    private var pendingVoteToken: String? = null
+
     init {
         refreshSystemStatus()
         locked = appLockEnabled && biometricAvailable
         NotificationService.refresh(context)
-        // 冷启动已有保存的站点：必须立刻用密钥换会话并加载页面，
-        // 否则 Web 页没有任何 pendingUrl，会停在空白。
-        // 但外部分享/深链冷启动时交给 MainActivity.handleIntent 决定落地页，
-        // 否则异步换会话完成后会把分享页/引导页覆盖回 Web 页。
         if (!skipAutoOpen && app.profiles.active() != null) openActiveSite()
     }
 
-    // ── WebView 管理 ────────────────────────────────────────────────
+    // ── 导航 ────────────────────────────────────────────────────────
 
-    fun webView(): TamaBoxWebView {
-        webView?.let { return it }
-        return TamaBoxWebView(context, this).also { webView = it }
+    private fun navigate(target: Screen) {
+        if (screen == target) return
+        backStack.addLast(screen)
+        screen = target
     }
 
-    fun attachWebView(view: TamaBoxWebView) {
-        (view.parent as? ViewGroup)?.removeView(view)
-        loadPending()
-    }
-
-    fun goBackInWeb(): Boolean {
-        val view = webView ?: return false
-        if (view.canGoBack()) {
-            view.goBack()
-            return true
+    /** 返回 true 表示已消费返回键。 */
+    fun goBack(): Boolean {
+        if (screen == Screen.Main) {
+            if (tab != TAB_QUESTIONS) {
+                tab = TAB_QUESTIONS
+                return true
+            }
+            return false
         }
-        return false
+        val prev = backStack.removeLastOrNull()
+        screen = prev ?: if (app.profiles.active() != null) Screen.Main else Screen.Onboarding
+        if (screen is Screen.Main && prev == null) tab = TAB_QUESTIONS
+        return true
     }
 
-    private fun loadPending() {
-        val view = webView ?: return
-        val target = pendingUrl ?: return
-        if (allowedServer.isNotEmpty()) view.attachServer(allowedServer)
-        if (loadedUrl == target) return
-        loadedUrl = target
-        view.loadUrl(target)
+    fun selectTab(index: Int) {
+        if (index !in 0..TAB_ME) return
+        tab = index
+        statusMessage = ""
+        when (index) {
+            TAB_QUESTIONS -> if (!questionsLoaded) openActiveSite()
+            TAB_CHATS -> if (!chatsLoaded) loadChats(true)
+            TAB_VOTES -> if (!votesLoaded) loadVotes(true)
+            TAB_EXPLORE -> if (!exploreLoaded) loadExplore()
+            TAB_ME -> if (!settingsLoaded) loadSettings()
+        }
     }
 
-    // ── 站点登录与切换 ──────────────────────────────────────────────
+    // ── 站点切换与初始加载 ──────────────────────────────────────────
+
+    private fun isCurrent(key: KeyFile): Boolean = app.profiles.activeId() == key.id
+
+    private fun toast(message: String) {
+        if (message.isNotBlank()) Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun resetWorkspace() {
+        workspaceError = ""
+        workspaceLoading = false
+        profile = null
+        questions = emptyList()
+        questionStats = null
+        questionsLoading = false
+        questionsLoaded = false
+        questionsHasMore = false
+        questionsCursor = ""
+        questionsError = ""
+        question = null
+        questionId = 0
+        questionLoading = false
+        questionError = ""
+        chats = emptyList()
+        chatsLoading = false
+        chatsLoaded = false
+        chatsHasMore = false
+        chatsCursor = ""
+        chatsTotal = 0
+        chatsError = ""
+        chat = null
+        chatToken = ""
+        chatLoading = false
+        chatError = ""
+        votes = emptyList()
+        votesLoading = false
+        votesLoaded = false
+        votesHasMore = false
+        votesCursor = ""
+        votesError = ""
+        vote = null
+        voteId = 0
+        voteLoading = false
+        voteError = ""
+        voteResultsText = ""
+        voteResultsJson = null
+        explore = null
+        exploreLoading = false
+        exploreLoaded = false
+        exploreError = ""
+        explorePage = 1
+        exploreQuery = ""
+        exploreSort = "latest"
+        insights = null
+        insightsLoading = false
+        insightsError = ""
+        insightsLoaded = false
+        settings = null
+        settingsLoading = false
+        settingsError = ""
+        settingsLoaded = false
+        clientKeys = emptyList()
+        totpSecret = ""
+        totpUri = ""
+        recoveryCodes = emptyList()
+        questionQuery = ""
+        questionStatus = ""
+        questionType = ""
+        questionRead = ""
+        questionReported = false
+        questionSort = "latest"
+        voteFilter = ""
+        pendingFocusQuestionId = null
+        pendingVoteToken = null
+    }
 
     /**
-     * 用激活站点的设备密钥换取 WebView 会话并加载站点页面。
-     * targetUrl 可来自通知点击（形如 https://server/_/domain/123），会作为 to 参数让服务端 303 直达。
+     * 用激活站点的设备密钥直连原生 API，加载资料与首页提问列表。
+     * focusQuestionId / voteToken 用于通知、深链、扫码直达。
      */
-    fun openActiveSite(targetUrl: String? = null, shareToken: String? = null) {
-        // 非分享流程打开站点时清掉可能残留的分享草稿（避免下次进提问页误注入旧内容）。
-        if (shareToken == null) clearPendingShare()
+    fun openActiveSite(focusQuestionId: Long? = null, voteToken: String? = null) {
         val key = app.profiles.active()
         if (key == null) {
             statusMessage = app.profiles.message()
             screen = Screen.Onboarding
             return
         }
-        webError = ""
-        webLoading = true
+        resetWorkspace()
+        pendingFocusQuestionId = focusQuestionId
+        pendingVoteToken = voteToken
+        screen = Screen.Main
+        tab = TAB_QUESTIONS
+        backStack.clear()
+        workspaceLoading = true
+        workspaceError = ""
+        val keyId = key.id
         scope.launch {
-            busy = true
-            statusMessage = ""
-            val server = key.server.trimEnd('/')
-            val targetPath = when {
-                targetUrl == null -> ""
-                targetUrl.startsWith(server) -> targetUrl.removePrefix(server)
-                targetUrl.startsWith("/") && !targetUrl.startsWith("//") -> targetUrl
-                else -> ""
-            }
-            val result = withContext(Dispatchers.IO) { app.api.fetchSession(server, key.token, targetPath) }
-            busy = false
-            webLoading = false
-            if (result.ok) {
-                SessionBridge.applySetCookies(server, result.setCookies)
-                val dark = (context.resources.configuration.uiMode and
-                    android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                    android.content.res.Configuration.UI_MODE_NIGHT_YES
-                SessionBridge.ensureThemeCookie(server, dark)
-                allowedServer = server
-                val location = result.location.ifEmpty { "/" }
-                val url = if (location.startsWith("http://") || location.startsWith("https://")) {
-                    location
-                } else {
-                    server + location
+            try {
+                val p = withContext(Dispatchers.IO) { app.clientApi.profile(key.server, key.token) }
+                if (!isCurrent(key)) return@launch
+                profile = p
+                val page = withContext(Dispatchers.IO) {
+                    app.clientApi.listQuestions(key.server, key.token, QuestionListFilter(sort = questionSort, limit = 30))
                 }
-                pendingUrl = url
-                loadedUrl = null
-                statusMessage = ""
-                screen = Screen.Web(url)
-                loadPending()
-                return@launch
-            }
-            if (result.invalid) {
-                // 只有服务端明确判定密钥失效才清理本地站点（桌面端同一规则）。
-                app.profiles.resetActive()
-                Notifications.removeProfileNotifications(context, key.id)
-                refreshProfiles()
-                NotificationService.refresh(context)
-                statusMessage = app.profiles.message()
-                if (app.profiles.active() != null) {
-                    openActiveSite()
-                } else {
-                    pendingUrl = null
-                    screen = Screen.Onboarding
+                if (!isCurrent(key)) return@launch
+                questions = page.items
+                questionsCursor = page.nextCursor
+                questionsHasMore = page.hasMore
+                questionStats = page.stats
+                questionsLoaded = true
+                workspaceLoading = false
+                val focus = pendingFocusQuestionId
+                pendingFocusQuestionId = null
+                if (focus != null) {
+                    openQuestion(focus)
+                } else if (voteToken != null) {
+                    // 进入投票 tab 并加载列表后按 link_token 匹配。
+                    tab = TAB_VOTES
+                    loadVotes(true)
                 }
-            } else {
-                statusMessage = result.message
-                webError = result.message
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: KeyInvalidException) {
+                if (isCurrent(key)) handleKeyInvalid(key)
+            } catch (e: Exception) {
+                if (!isCurrent(key)) return@launch
+                workspaceLoading = false
+                workspaceError = e.message ?: "加载失败"
+                statusMessage = workspaceError
+                toast(workspaceError)
             }
         }
     }
 
-    fun openWebLogin(serverRaw: String) {
-        val server = try {
-            KeyFiles.validateServerUrl(serverRaw)
-        } catch (e: KeyFileException) {
-            statusMessage = e.message ?: "站点地址无效"
+    private fun handleKeyInvalid(key: KeyFile) {
+        // 可能多个并发请求同时收到 401：只有第一次真正清理，后续请求直接忽略。
+        if (!isCurrent(key)) return
+        if (app.profiles.profiles().none { it.id == key.id }) return
+        app.profiles.resetActive()
+        Notifications.removeProfileNotifications(context, key.id)
+        refreshProfiles()
+        NotificationService.refresh(context)
+        resetWorkspace()
+        statusMessage = app.profiles.message()
+        toast(statusMessage)
+        if (app.profiles.active() != null) openActiveSite() else screen = Screen.Onboarding
+    }
+
+    private fun refreshProfiles() {
+        profiles = app.profiles.profiles()
+        activeId = app.profiles.activeId()
+    }
+
+    /** 统一的异步 API 调用：401 清理失效密钥，其他错误提示重试。回调在主线程。 */
+    private fun <T> apiCall(
+        key: KeyFile,
+        block: (KeyFile) -> T,
+        onOk: (T) -> Unit,
+        onErr: (String) -> Unit = { toast(it) },
+    ) {
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { block(key) }
+                if (!isCurrent(key)) return@launch
+                onOk(result)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: KeyInvalidException) {
+                if (isCurrent(key)) handleKeyInvalid(key)
+            } catch (e: Exception) {
+                if (isCurrent(key)) onErr(e.message ?: "操作失败")
+            }
+        }
+    }
+
+    // ── 提问列表 ────────────────────────────────────────────────────
+
+    private fun currentFilter(cursor: String) = QuestionListFilter(
+        status = questionStatus, type = questionType, read = questionRead,
+        reported = questionReported, sort = questionSort, query = questionQuery,
+        cursor = cursor, limit = 30,
+    )
+
+    fun updateQuestionQuery(value: String) { questionQuery = value }
+    fun applyQuestionStatus(value: String) { questionStatus = value; loadQuestions(true) }
+    fun applyQuestionType(value: String) { questionType = value; loadQuestions(true) }
+    fun applyQuestionRead(value: String) { questionRead = value; loadQuestions(true) }
+    fun toggleQuestionReported() { questionReported = !questionReported; loadQuestions(true) }
+    fun toggleQuestionSort() { questionSort = if (questionSort == "latest") "oldest" else "latest"; loadQuestions(true) }
+    /** 筛选面板一次性应用多个条件，只触发一次请求。 */
+    fun applyQuestionFilters(type: String, read: String, reported: Boolean, sort: String) {
+        questionType = type
+        questionRead = read
+        questionReported = reported
+        questionSort = sort
+        loadQuestions(true)
+    }
+
+    fun loadQuestions(reset: Boolean = true, silent: Boolean = false) {
+        val key = app.profiles.active() ?: return
+        if (questionsLoading) return
+        if (!reset && !questionsHasMore) return
+        questionsLoading = true
+        if (reset) questionsError = ""
+        apiCall(
+            key,
+            { k -> app.clientApi.listQuestions(k.server, k.token, currentFilter(if (reset) "" else questionsCursor)) },
+            { page ->
+                if (reset) {
+                    questions = page.items
+                } else {
+                    questions = questions + page.items
+                }
+                questionsCursor = page.nextCursor
+                questionsHasMore = page.hasMore
+                page.stats?.let { questionStats = it }
+                questionsLoading = false
+                questionsLoaded = true
+                questionsError = ""
+            },
+            { msg ->
+                questionsLoading = false
+                questionsError = msg
+                if (!silent) toast(msg)
+            },
+        )
+    }
+
+    fun refreshQuestions() = loadQuestions(true)
+    fun loadMoreQuestions() = loadQuestions(false)
+
+    // ── 提问详情与操作 ──────────────────────────────────────────────
+
+    fun openQuestion(id: Long) {
+        questionId = id
+        question = null
+        questionError = ""
+        navigate(Screen.QuestionDetail(id))
+        loadQuestion(id)
+    }
+
+    fun loadQuestion(id: Long = questionId, showLoading: Boolean = true) {
+        val key = app.profiles.active() ?: return
+        if (showLoading) {
+            questionLoading = true
+            questionError = ""
+        }
+        apiCall(
+            key,
+            { k -> app.clientApi.getQuestion(k.server, k.token, id) },
+            { d -> question = d; questionLoading = false; questionError = "" },
+            { msg ->
+                questionLoading = false
+                questionError = msg
+                if (showLoading) toast(msg)
+            },
+        )
+    }
+
+    private fun readImage(uri: Uri): UploadImage {
+        val resolver = context.contentResolver
+        val name = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "image.jpg"
+        val mime = resolver.getType(uri) ?: "image/jpeg"
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw ApiException("无法读取选择的图片")
+        if (bytes.isEmpty()) throw ApiException("选择的图片为空")
+        if (bytes.size > 12 * 1024 * 1024) throw ApiException("图片过大（最大 12MB）")
+        return UploadImage(name, mime, bytes)
+    }
+
+    /**
+     * 提交回答（文本 + 可选单图）。imageUri 来自系统图片选择器，直传 multipart，
+     * 不经过任何网页表单或 JS。
+     */
+    fun submitAnswer(id: Long, answer: String, imageUri: Uri?) {
+        val key = app.profiles.active() ?: return
+        if (answering) return
+        if (answer.isBlank() && imageUri == null) {
+            toast("请填写回答内容或选择图片")
             return
         }
-        statusMessage = ""
-        allowedServer = server
-        pendingUrl = "$server/login"
-        loadedUrl = null
-        screen = Screen.WebLogin(server)
-        loadPending()
+        answering = true
+        apiCall(
+            key,
+            { k ->
+                val image = imageUri?.let { readImage(it) }
+                app.clientApi.answerQuestion(k.server, k.token, id, answer, image)
+            },
+            { (msg, detail) ->
+                answering = false
+                question = detail
+                answerSuccessTick += 1
+                toast(msg.ifBlank { "回答已发布" })
+                loadQuestions(true, silent = true)
+            },
+            { msg -> answering = false; toast(msg) },
+        )
     }
 
-    fun cancelWebLogin() {
-        statusMessage = ""
-        if (app.profiles.active() != null) {
-            backToWeb()
-        } else {
-            pendingUrl = null
-            screen = Screen.Onboarding
+    fun submitFollowUpAnswer(questionId: Long, followUpId: Long, answer: String) {
+        val key = app.profiles.active() ?: return
+        if (answering) return
+        if (answer.isBlank()) {
+            toast("请填写追问回答")
+            return
+        }
+        answering = true
+        apiCall(
+            key,
+            { k -> app.clientApi.answerFollowUp(k.server, k.token, questionId, followUpId, answer) },
+            { (msg, detail) ->
+                answering = false
+                question = detail
+                answerSuccessTick += 1
+                toast(msg.ifBlank { "追问回答已发布" })
+                loadQuestions(true, silent = true)
+            },
+            { msg -> answering = false; toast(msg) },
+        )
+    }
+
+    private fun afterQuestionAction() {
+        val id = questionId
+        if (id > 0) loadQuestion(id, showLoading = false)
+        loadQuestions(true, silent = true)
+    }
+
+    fun toggleQuestionRead() {
+        val q = question ?: return
+        val key = app.profiles.active() ?: return
+        apiCall(
+            key,
+            { k ->
+                if (q.isRead) app.clientApi.questionSetUnread(k.server, k.token, q.id)
+                else app.clientApi.questionSetRead(k.server, k.token, q.id)
+            },
+            { afterQuestionAction() },
+        )
+    }
+
+    fun toggleQuestionPin() {
+        val q = question ?: return
+        val key = app.profiles.active() ?: return
+        apiCall(key, { k -> app.clientApi.questionTogglePin(k.server, k.token, q.id) }, { afterQuestionAction() })
+    }
+
+    fun toggleQuestionPrivate() {
+        val q = question ?: return
+        val key = app.profiles.active() ?: return
+        apiCall(
+            key,
+            { k ->
+                if (q.isPrivate) app.clientApi.questionSetPublic(k.server, k.token, q.id)
+                else app.clientApi.questionSetPrivate(k.server, k.token, q.id)
+            },
+            { afterQuestionAction() },
+        )
+    }
+
+    fun deleteQuestion() {
+        val q = question ?: return
+        val key = app.profiles.active() ?: return
+        apiCall(
+            key,
+            { k -> app.clientApi.questionDelete(k.server, k.token, q.id) },
+            {
+                toast("提问已删除")
+                goBack()
+                loadQuestions(true, silent = true)
+            },
+        )
+    }
+
+    fun openNextUnread() {
+        val q = question ?: return
+        val key = app.profiles.active() ?: return
+        apiCall(
+            key,
+            { k -> app.clientApi.questionNextUnread(k.server, k.token, q.id) },
+            { res ->
+                if (res.nextUnreadId > 0) openQuestion(res.nextUnreadId) else toast("没有更多未读提问")
+            },
+        )
+    }
+
+    // ── 私聊 ────────────────────────────────────────────────────────
+
+    fun loadChats(reset: Boolean = true, silent: Boolean = false) {
+        val key = app.profiles.active() ?: return
+        if (chatsLoading) return
+        if (!reset && !chatsHasMore) return
+        chatsLoading = true
+        if (reset) chatsError = ""
+        apiCall(
+            key,
+            { k -> app.clientApi.listChats(k.server, k.token, if (reset) "" else chatsCursor, 30) },
+            { page ->
+                chats = if (reset) page.items else chats + page.items
+                chatsCursor = page.nextCursor
+                chatsHasMore = page.hasMore
+                chatsTotal = page.total
+                chatsLoading = false
+                chatsLoaded = true
+                chatsError = ""
+            },
+            { msg ->
+                chatsLoading = false
+                chatsError = msg
+                if (!silent) toast(msg)
+            },
+        )
+    }
+
+    fun openChat(token: String) {
+        chatToken = token
+        chat = null
+        chatError = ""
+        navigate(Screen.ChatDetail(token))
+        loadChat(token)
+    }
+
+    fun loadChat(token: String = chatToken, showLoading: Boolean = true) {
+        val key = app.profiles.active() ?: return
+        if (showLoading) {
+            chatLoading = true
+            chatError = ""
+        }
+        apiCall(
+            key,
+            { k -> app.clientApi.getChat(k.server, k.token, token) },
+            { d -> chat = d; chatLoading = false; chatError = "" },
+            { msg ->
+                chatLoading = false
+                chatError = msg
+                if (showLoading) toast(msg)
+            },
+        )
+    }
+
+    fun sendChatMessage(content: String, imageUri: Uri?) {
+        val key = app.profiles.active() ?: return
+        val token = chatToken
+        if (sendingChat || token.isEmpty()) return
+        if (content.isBlank() && imageUri == null) {
+            toast("请填写消息内容或选择图片")
+            return
+        }
+        sendingChat = true
+        apiCall(
+            key,
+            { k ->
+                val image = imageUri?.let { readImage(it) }
+                app.clientApi.sendChatMessage(k.server, k.token, token, content, image)
+            },
+            { res ->
+                sendingChat = false
+                // 发送成功：用返回的消息立即追加，随后后台刷新保持与服务端一致。
+                val current = chat
+                if (current != null && res.message != null) {
+                    chat = current.copy(
+                        messages = current.messages + res.message,
+                        messageCount = res.messageCount,
+                        maxMessages = res.maxMessages,
+                        isClosed = res.isClosed,
+                        canSend = res.canSend,
+                    )
+                }
+                loadChat(token, showLoading = false)
+                loadChats(true, silent = true)
+            },
+            { msg -> sendingChat = false; toast(msg) },
+        )
+    }
+
+    fun toggleChatBlock() {
+        val key = app.profiles.active() ?: return
+        val token = chatToken
+        if (token.isEmpty()) return
+        apiCall(
+            key,
+            { k -> app.clientApi.toggleChatBlock(k.server, k.token, token) },
+            { blocked ->
+                chat = chat?.copy(isBlocked = blocked)
+                toast(if (blocked) "已拉黑该会话" else "已取消拉黑")
+                loadChat(token, showLoading = false)
+                loadChats(true, silent = true)
+            },
+        )
+    }
+
+    fun deleteChat() {
+        val key = app.profiles.active() ?: return
+        val token = chatToken
+        if (token.isEmpty()) return
+        apiCall(
+            key,
+            { k -> app.clientApi.deleteChat(k.server, k.token, token) },
+            {
+                toast("会话已删除")
+                goBack()
+                loadChats(true, silent = true)
+            },
+        )
+    }
+
+    // ── 投票 ────────────────────────────────────────────────────────
+
+    fun applyVoteFilter(status: String) {
+        if (voteFilter == status) return
+        voteFilter = status
+        loadVotes(true)
+    }
+
+    fun loadVotes(reset: Boolean = true, silent: Boolean = false) {
+        val key = app.profiles.active() ?: return
+        if (votesLoading) return
+        if (!reset && !votesHasMore) return
+        votesLoading = true
+        if (reset) votesError = ""
+        apiCall(
+            key,
+            { k -> app.clientApi.listVotes(k.server, k.token, voteFilter, if (reset) "" else votesCursor, 30) },
+            { page ->
+                votes = if (reset) page.items else votes + page.items
+                votesCursor = page.nextCursor
+                votesHasMore = page.hasMore
+                votesLoading = false
+                votesLoaded = true
+                votesError = ""
+                val token = pendingVoteToken
+                if (token != null) {
+                    pendingVoteToken = null
+                    val found = votes.firstOrNull { it.linkToken == token }
+                    if (found != null) openVote(found.id)
+                    else toast("未找到该投票（可能不属于当前站点）")
+                }
+            },
+            { msg ->
+                votesLoading = false
+                votesError = msg
+                if (!silent) toast(msg)
+            },
+        )
+    }
+
+    fun openVote(id: Long) {
+        voteId = id
+        vote = null
+        voteError = ""
+        voteResultsText = ""
+        voteResultsJson = null
+        navigate(Screen.VoteDetail(id))
+        loadVote(id)
+    }
+
+    fun loadVote(id: Long = voteId, showLoading: Boolean = true) {
+        val key = app.profiles.active() ?: return
+        if (showLoading) {
+            voteLoading = true
+            voteError = ""
+        }
+        apiCall(
+            key,
+            { k -> app.clientApi.getVote(k.server, k.token, id) },
+            { d -> vote = d; voteLoading = false; voteError = "" },
+            { msg ->
+                voteLoading = false
+                voteError = msg
+                if (showLoading) toast(msg)
+            },
+        )
+    }
+
+    fun loadVoteResults() {
+        val key = app.profiles.active() ?: return
+        val id = voteId
+        if (id <= 0 || voteResultsLoading) return
+        voteResultsLoading = true
+        apiCall(
+            key,
+            { k -> app.clientApi.voteResults(k.server, k.token, id) },
+            { obj ->
+                voteResultsLoading = false
+                voteResultsText = VoteResultsFormatter.format(obj)
+                voteResultsJson = obj
+            },
+            { msg -> voteResultsLoading = false; toast(msg) },
+        )
+    }
+
+    fun exportVoteCsv() {
+        val key = app.profiles.active() ?: return
+        val id = voteId
+        if (id <= 0) return
+        apiCall(
+            key,
+            { k -> app.clientApi.exportVoteCsv(k.server, k.token, id) },
+            { bytes ->
+                val saved = ExportFiles.save(context, "vote_${id}.csv", "text/csv", bytes)
+                toast(if (saved != null) "已导出：$saved" else "保存 CSV 失败")
+            },
+        )
+    }
+
+    fun publishVote() {
+        val key = app.profiles.active() ?: return
+        val id = voteId
+        apiCall(
+            key,
+            { k -> app.clientApi.publishVote(k.server, k.token, id) },
+            { d -> vote = d; toast("投票已发布"); loadVotes(true, silent = true) },
+        )
+    }
+
+    fun closeVote() {
+        val key = app.profiles.active() ?: return
+        val id = voteId
+        apiCall(
+            key,
+            { k -> app.clientApi.closeVote(k.server, k.token, id) },
+            { d -> vote = d; toast("投票已结束"); loadVotes(true, silent = true) },
+        )
+    }
+
+    fun deleteVote() {
+        val key = app.profiles.active() ?: return
+        val id = voteId
+        apiCall(
+            key,
+            { k -> app.clientApi.deleteVote(k.server, k.token, id) },
+            {
+                toast("投票已删除")
+                goBack()
+                loadVotes(true, silent = true)
+            },
+        )
+    }
+
+    fun openVoteEditor(id: Long) {
+        editorVoteId = id
+        navigate(Screen.VoteEdit(id))
+        if (id > 0) loadVote(id)
+    }
+
+    /**
+     * 保存投票（新建或编辑）。payload 已按服务端字段组装；publish=true 时保存后立即发布。
+     */
+    fun saveVote(id: Long, payload: JSONObject, publish: Boolean) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        val body = JSONObject(payload.toString())
+        if (!body.has("action")) body.put("action", if (publish) "publish" else "draft")
+        apiCall(
+            key,
+            { k ->
+                val out = if (id > 0) app.clientApi.updateVote(k.server, k.token, id, body)
+                else app.clientApi.createVote(k.server, k.token, body)
+                if (publish && out.vote.status == "draft") {
+                    app.clientApi.publishVote(k.server, k.token, out.vote.id)
+                } else out
+            },
+            { out ->
+                busy = false
+                toast(if (publish) "投票已发布" else "投票已保存")
+                loadVotes(true, silent = true)
+                if (id > 0) {
+                    goBack()
+                    loadVote(out.vote.id, showLoading = false)
+                } else {
+                    goBack()
+                    openVote(out.vote.id)
+                }
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    // ── 探索（公开接口，不需要设备密钥） ──────────────────────────
+
+    fun searchExplore(query: String) {
+        exploreQuery = query.trim()
+        explorePage = 1
+        loadExplore()
+    }
+
+    fun applyExploreSort(sort: String) {
+        if (exploreSort == sort) return
+        exploreSort = if (sort == "oldest") "oldest" else "latest"
+        explorePage = 1
+        loadExplore()
+    }
+
+    fun exploreToPage(page: Int) {
+        if (page < 1 || exploreLoading) return
+        explorePage = page
+        loadExplore()
+    }
+
+    fun exploreSearchTag(tag: String) {
+        exploreQuery = tag
+        explorePage = 1
+        exploreSort = "latest"
+        loadExplore()
+    }
+
+    fun loadExplore() {
+        val key = app.profiles.active() ?: return
+        if (exploreLoading) return
+        exploreLoading = true
+        exploreError = ""
+        val server = key.server
+        scope.launch {
+            try {
+                val data = withContext(Dispatchers.IO) {
+                    app.clientApi.explore(server, exploreQuery, exploreSort, explorePage)
+                }
+                if (!isCurrent(key)) return@launch
+                explore = data
+                explorePage = data.page
+                exploreLoaded = true
+                exploreLoading = false
+                exploreError = ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isCurrent(key)) return@launch
+                exploreLoading = false
+                exploreError = e.message ?: "加载探索页失败"
+                toast(exploreError)
+            }
+        }
+    }
+
+    fun exploreRandom() {
+        val key = app.profiles.active() ?: return
+        if (exploreRandomLoading) return
+        exploreRandomLoading = true
+        scope.launch {
+            try {
+                val users = withContext(Dispatchers.IO) { app.clientApi.exploreRandom(key.server) }
+                if (!isCurrent(key)) return@launch
+                explore = explore?.copy(recommendUsers = users)
+                exploreRandomLoading = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isCurrent(key)) return@launch
+                exploreRandomLoading = false
+                toast(e.message ?: "获取推荐失败")
+            }
+        }
+    }
+
+    // ── 数据洞察 ────────────────────────────────────────────────────
+
+    fun openInsights() {
+        navigate(Screen.Insights)
+        loadInsights()
+    }
+
+    fun loadInsights(showLoading: Boolean = true) {
+        val key = app.profiles.active() ?: return
+        if (showLoading) {
+            insightsLoading = true
+            insightsError = ""
+        }
+        apiCall(
+            key,
+            { k -> app.clientApi.insights(k.server, k.token) },
+            { data ->
+                insights = data
+                insightsLoaded = true
+                insightsLoading = false
+                insightsError = ""
+            },
+            { msg ->
+                insightsLoading = false
+                insightsError = msg
+                if (showLoading) toast(msg)
+            },
+        )
+    }
+
+    // ── 站点资料与安全设置 ──────────────────────────────────────────
+
+    fun loadSettings(showLoading: Boolean = true) {
+        val key = app.profiles.active() ?: return
+        if (showLoading) {
+            settingsLoading = true
+            settingsError = ""
+        }
+        apiCall(
+            key,
+            { k -> app.clientApi.getSettings(k.server, k.token) },
+            { data ->
+                settings = data
+                settingsLoaded = true
+                settingsLoading = false
+                settingsError = ""
+            },
+            { msg ->
+                settingsLoading = false
+                settingsError = msg
+                if (showLoading) toast(msg)
+            },
+        )
+    }
+
+    private fun settingsAction(okMessage: String, block: (KeyFile) -> Unit) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> block(k) },
+            {
+                busy = false
+                toast(okMessage)
+                loadSettings(showLoading = false)
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    fun saveProfileDetails(
+        name: String,
+        intro: String,
+        language: String,
+        notifyEmail: Boolean,
+        telegramChatId: String,
+        theme: String,
+    ) {
+        settingsAction("资料已保存") { k ->
+            val payload = JSONObject().apply {
+                put("name", name.trim())
+                put("intro", intro.trim())
+                put("language", language)
+                put("notify_email", notifyEmail)
+                put("telegram_chat_id", telegramChatId.trim())
+            }
+            app.clientApi.updateProfile(k.server, k.token, payload)
+            if (theme.isNotBlank() && theme != settings?.profile?.theme) {
+                app.clientApi.updateTheme(k.server, k.token, theme)
+            }
+        }
+    }
+
+    fun saveTheme(slug: String) {
+        settingsAction("主题已保存") { k -> app.clientApi.updateTheme(k.server, k.token, slug) }
+    }
+
+    fun saveChatSettings(maxMessages: Int, dailyLimit: Int) {
+        settingsAction("私聊设置已保存") { k ->
+            app.clientApi.updateChatSettings(k.server, k.token, maxMessages, dailyLimit)
+        }
+    }
+
+    fun saveFeature(payload: JSONObject) {
+        settingsAction("功能设置已保存") { k -> app.clientApi.updateFeature(k.server, k.token, payload) }
+    }
+
+    fun resetFeatureQuota(feature: String) {
+        settingsAction("收集计数已清零") { k -> app.clientApi.resetFeatureQuota(k.server, k.token, feature) }
+    }
+
+    fun savePagePassword(password: String) {
+        settingsAction("页面访问密码已更新") { k -> app.clientApi.updatePagePassword(k.server, k.token, password) }
+    }
+
+    fun saveAskPassword(password: String) {
+        settingsAction("提问密码已更新") { k -> app.clientApi.updateAskPassword(k.server, k.token, password) }
+    }
+
+    fun saveHarassment(registerOnly: Boolean) {
+        settingsAction("防骚扰设置已保存") { k -> app.clientApi.updateHarassment(k.server, k.token, registerOnly) }
+    }
+
+    fun saveBlockWords(words: String) {
+        settingsAction("屏蔽词已保存") { k -> app.clientApi.updateBlockWords(k.server, k.token, words) }
+    }
+
+    fun saveStrictness(strictness: String) {
+        settingsAction("审核严格度已保存") { k -> app.clientApi.updateModerationStrictness(k.server, k.token, strictness) }
+    }
+
+    fun saveTags(tags: String, showInHome: Boolean) {
+        settingsAction("标签已保存") { k -> app.clientApi.updateTags(k.server, k.token, tags, showInHome) }
+    }
+
+    fun changePassword(oldPassword: String, newPassword: String, code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.changePassword(k.server, k.token, oldPassword, newPassword, code) },
+            {
+                busy = false
+                toast("密码已修改，请重新登录")
+                handleKeyInvalid(key)
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    fun loadClientKeys() {
+        val key = app.profiles.active() ?: return
+        if (keysLoading) return
+        keysLoading = true
+        apiCall(
+            key,
+            { k -> app.clientApi.listClientKeys(k.server, k.token) },
+            { page -> clientKeys = page.items; keysLoading = false },
+            { msg -> keysLoading = false; toast(msg) },
+        )
+    }
+
+    fun createClientKey(device: String, password: String, code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.createClientKey(k.server, k.token, device.ifBlank { ClientInfo.defaultDeviceName() }, password, code) },
+            { newKey ->
+                busy = false
+                val saved = saveKeyFile(newKey)
+                toast(if (saved != null) "新密钥已保存：$saved" else "保存密钥文件失败")
+                loadClientKeys()
+                loadSettings(showLoading = false)
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    private fun saveKeyFile(key: ClientKeyFile): String? {
+        val raw = (key.toJson().toString(2) + "\n").toByteArray(Charsets.UTF_8)
+        val base = key.device.ifBlank { "tamabox-client" }.replace(Regex("[^A-Za-z0-9\\u4e00-\\u9fff._-]"), "_")
+        return ExportFiles.save(context, "$base.tbkey", "application/json", raw)
+    }
+
+    fun revokeClientKey(id: Long) {
+        settingsAction("设备密钥已撤销") { k -> app.clientApi.revokeClientKey(k.server, k.token, id) }
+    }
+
+    fun revokeAllClientKeys(password: String, code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.revokeAllClientKeys(k.server, k.token, password, code) },
+            {
+                busy = false
+                toast("已撤销全部其他设备密钥")
+                loadClientKeys()
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    fun setupTotp(password: String, code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.totpSetup(k.server, k.token, password, code) },
+            { (secret, uri) ->
+                busy = false
+                totpSecret = secret
+                totpUri = uri
+                toast("已生成两步验证密钥，请扫码或手动输入后确认开启")
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    fun enableTotp(code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.totpEnable(k.server, k.token, code) },
+            { codes ->
+                busy = false
+                recoveryCodes = codes
+                totpSecret = ""
+                totpUri = ""
+                toast("两步验证已开启，请妥善保存恢复码")
+                loadSettings(showLoading = false)
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    fun disableTotp(code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.totpDisable(k.server, k.token, code) },
+            {
+                busy = false
+                recoveryCodes = emptyList()
+                toast("两步验证已关闭")
+                loadSettings(showLoading = false)
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    fun regenerateRecoveryCodes(code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.totpRegenerateRecoveryCodes(k.server, k.token, code) },
+            { codes -> busy = false; recoveryCodes = codes; toast("恢复码已重新生成") },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    fun deactivateAccount(password: String, code: String) {
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.deactivate(k.server, k.token, password, code) },
+            {
+                busy = false
+                toast("账号已注销")
+                handleKeyInvalid(key)
+            },
+            { msg -> busy = false; toast(msg) },
+        )
+    }
+
+    // ── 密钥导入 / 扫码授权 / 站点管理 ──────────────────────────────
+
+    fun setPickKeyFileLauncher(block: () -> Unit) {
+        pickKeyFileLauncher = block
+    }
+
+    fun pickKeyFile() {
+        pickKeyFileLauncher?.invoke()
+    }
+
+    fun importKeyText(text: String) {
+        scope.launch {
+            val key = try {
+                KeyFiles.parse(text)
+            } catch (e: Exception) {
+                statusMessage = e.message ?: "导入失败"
+                toast(statusMessage)
+                return@launch
+            }
+            val err = withContext(Dispatchers.IO) { app.profiles.addProfile(key) }
+            if (err != null) {
+                statusMessage = err
+                toast(err)
+                return@launch
+            }
+            refreshProfiles()
+            statusMessage = ""
+            toast("导入成功，正在登录…")
+            NotificationService.refresh(context)
+            openActiveSite()
+        }
+    }
+
+    fun importKeyFromUri(uri: Uri) {
+        scope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+            }
+            if (text == null) {
+                toast("无法读取密钥文件")
+                return@launch
+            }
+            importKeyText(text)
+        }
+    }
+
+    /** 分享进来的文本文件：内容是合法 .tbkey 就导入，否则当作提问草稿。 */
+    fun importOrShareFromUri(uri: Uri) {
+        scope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+            }
+            if (text == null) {
+                toast("无法读取分享的文件")
+                return@launch
+            }
+            handleShareContent(text, null, null)
         }
     }
 
@@ -338,6 +1475,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             KeyFiles.validateServerUrl(serverRaw)
         } catch (e: KeyFileException) {
             statusMessage = e.message ?: "站点地址无效"
+            toast(statusMessage)
             return
         }
         statusMessage = ""
@@ -345,7 +1483,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         startScanFlow(server)
     }
 
-    /** 扫码授权：申请一次性码 → 展示二维码 → 每 2 秒轮询授权结果（批准时一次下发密钥）。 */
     private fun startScanFlow(server: String) {
         scanJob?.cancel()
         scanJob = null
@@ -357,21 +1494,15 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             }
             val started = startRes.getOrElse { e ->
                 scanState = ScanUiState(
-                    server = server,
-                    loading = false,
-                    terminal = "error",
+                    server = server, loading = false, terminal = "error",
                     hint = e.message ?: "无法获取扫码授权信息",
                 )
                 return@launch
             }
             val expiresAt = System.currentTimeMillis() + started.expiresIn.coerceAtLeast(30) * 1000L
             scanState = ScanUiState(
-                server = server,
-                loading = false,
-                qrPngBase64 = started.qrPngBase64,
-                url = started.url,
-                expiresAtMs = expiresAt,
-                hint = "等待扫码授权…",
+                server = server, loading = false, qrPngBase64 = started.qrPngBase64,
+                url = started.url, expiresAtMs = expiresAt, hint = "等待扫码授权…",
             )
             while (isActive) {
                 if (System.currentTimeMillis() >= expiresAt) {
@@ -389,9 +1520,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     continue
                 }
                 when (result.status) {
-                    "pending" -> {
-                        // 仍在等待浏览器上确认；若之前有抖动提示则恢复。
-                        if (scanState?.hint != "等待扫码授权…") scanState = scanState?.copy(hint = "等待扫码授权…")
+                    "pending" -> if (scanState?.hint != "等待扫码授权…") {
+                        scanState = scanState?.copy(hint = "等待扫码授权…")
                     }
                     "approved" -> {
                         val key = result.key
@@ -425,7 +1555,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
     }
 
-    private suspend fun saveScannedKey(key: one.shiroko.tamabox.client.core.KeyFile) {
+    private suspend fun saveScannedKey(key: KeyFile) {
         val err = withContext(Dispatchers.IO) { app.profiles.addProfile(key) }
         if (err != null) {
             scanState = scanState?.copy(terminal = "error", hint = "保存密钥失败：$err")
@@ -434,10 +1564,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         refreshProfiles()
         statusMessage = ""
         NotificationService.refresh(context)
+        scanState = null
         openActiveSite()
     }
 
-    /** 重新申请一次性码（二维码过期 / 被拒绝 / 网络失败后）。 */
     fun restartScan() {
         val server = scanState?.server ?: (screen as? Screen.Scan)?.server ?: return
         startScanFlow(server)
@@ -448,45 +1578,39 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         scanJob = null
         scanState = null
         if (app.profiles.active() != null) {
-            backToWeb()
+            backStack.clear()
+            screen = Screen.Main
         } else {
-            pendingUrl = null
             screen = Screen.Onboarding
         }
     }
 
     fun openProfiles() {
         statusMessage = ""
-        screen = Screen.Profiles
+        navigate(Screen.Settings)
     }
 
     fun openSettings() {
-        screen = Screen.Settings
+        navigate(Screen.Settings)
     }
 
     fun addSite() {
         statusMessage = ""
+        backStack.clear()
         screen = Screen.Onboarding
     }
 
-    fun backToWeb() {
-        if (app.profiles.active() == null) {
-            screen = Screen.Onboarding
-            return
-        }
-        val target = pendingUrl
-        if (target != null) {
-            screen = Screen.Web(target)
-            loadPending()
-        } else {
-            openActiveSite()
-        }
+    fun openOnboardingFromSettings() {
+        statusMessage = ""
+        backStack.clear()
+        screen = Screen.Onboarding
     }
 
     fun activateSite(id: String) {
         val err = app.profiles.activate(id)
         if (err != null) {
             statusMessage = err
+            toast(err)
             return
         }
         refreshProfiles()
@@ -500,117 +1624,25 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         val err = app.profiles.delete(id)
         if (err != null) {
             statusMessage = err
+            toast(err)
             return
         }
         Notifications.removeProfileNotifications(context, id)
         refreshProfiles()
         statusMessage = app.profiles.message()
         if (app.profiles.active() == null) {
-            pendingUrl = null
-            loadedUrl = null
             NotificationService.stop(context)
+            resetWorkspace()
+            backStack.clear()
             screen = Screen.Onboarding
         } else {
             NotificationService.refresh(context)
-            // 删除非当前站点时留在原页面（站点管理/设置），避免无谓地跳回网站并重新换会话。
             if (wasActive) openActiveSite()
         }
     }
 
-    // ── 密钥导入 ────────────────────────────────────────────────────
+    // ── 分享提问 ────────────────────────────────────────────────────
 
-    fun setPickFileLauncher(block: (Intent) -> Unit) {
-        pickFileLauncher = block
-    }
-
-    fun setPickKeyFileLauncher(block: () -> Unit) {
-        pickKeyFileLauncher = block
-    }
-
-    fun pickKeyFile() {
-        pickKeyFileLauncher?.invoke()
-    }
-
-    fun importKeyText(text: String) {
-        scope.launch {
-            val key = try {
-                KeyFiles.parse(text)
-            } catch (e: Exception) {
-                statusMessage = e.message ?: "导入失败"
-                return@launch
-            }
-            val err = withContext(Dispatchers.IO) { app.profiles.addProfile(key) }
-            if (err != null) {
-                statusMessage = err
-                return@launch
-            }
-            refreshProfiles()
-            statusMessage = "导入成功，正在登录…"
-            NotificationService.refresh(context)
-            openActiveSite()
-        }
-    }
-
-    fun importKeyFromUri(uri: Uri) {
-        scope.launch {
-            val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                }.getOrNull()
-            }
-            if (text == null) {
-                statusMessage = "无法读取密钥文件"
-                return@launch
-            }
-            importKeyText(text)
-        }
-    }
-
-    /** 分享进来的文本文件：内容是合法 .tbkey 就导入，否则当作提问草稿。 */
-    fun importOrShareFromUri(uri: Uri) {
-        scope.launch {
-            val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                }.getOrNull()
-            }
-            if (text == null) {
-                Toast.makeText(context, "无法读取分享的文件", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            handleShareContent(text, null, null)
-        }
-    }
-
-    /** 由注入脚本在「导出客户端密钥」成功后经 JavaBridge 线程调用。 */
-    override fun onExportedKey(json: String): Boolean {
-        val key = try {
-            KeyFiles.parse(json)
-        } catch (e: Exception) {
-            return false
-        }
-        if (app.profiles.addProfile(key) != null) return false
-        mainHandler.post {
-            refreshProfiles()
-            statusMessage = ""
-            NotificationService.refresh(context)
-            openActiveSite()
-        }
-        return true
-    }
-
-    /** 注入的「客户端设置」按钮：切回主线程打开原生设置页。 */
-    override fun onOpenSettings() {
-        mainHandler.post {
-            statusMessage = ""
-            updateMessage = ""
-            screen = Screen.Settings
-        }
-    }
-
-    // ── 分享 / 选中文本提问 ──────────────────────────────────────────
-
-    /** 系统分享或文本选中菜单送来的内容：文字先尝试当 .tbkey 导入，否则作为提问草稿。 */
     fun handleShareContent(text: String?, imageUri: Uri?, imageName: String?) {
         if (imageUri != null) {
             startShareAsk(text?.trim().orEmpty(), imageUri, imageName?.takeIf { it.isNotBlank() } ?: "shared-image.jpg")
@@ -632,8 +1664,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         if (list.isEmpty()) {
             val msg = "请先登录站点后再分享提问。"
             statusMessage = msg
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-            pendingUrl = null
+            toast(msg)
             screen = Screen.Onboarding
             return
         }
@@ -656,115 +1687,120 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun cancelShareAsk() {
-        backToWeb()
+        backStack.clear()
+        screen = if (app.profiles.active() != null) Screen.Main else Screen.Onboarding
     }
 
     /**
-     * 切到目标站点并把分享内容预填进提问页：
-     * 图片先压成 ≤1600px 的 JPEG 存缓存，页面加载完成后由注入脚本通过同源临时地址取回并塞进 input.files。
+     * 原生分享提问：切换到目标站点，把文字写入剪贴板（有图片则压缩后保存到下载目录），
+     * 再用系统浏览器打开该站点的公开提问页。客户端内不再加载任何网页。
      */
     fun openShareAsk(profileId: String, text: String, imageUri: Uri?, imageName: String) {
         if (busy) return
         scope.launch {
             val key = app.profiles.profiles().firstOrNull { it.id == profileId }
             if (key == null) {
-                Toast.makeText(context, "目标站点已不存在", Toast.LENGTH_SHORT).show()
-                backToWeb()
+                toast("目标站点已不存在")
+                cancelShareAsk()
                 return@launch
             }
             if (profileId != app.profiles.activeId()) {
                 val err = app.profiles.activate(profileId)
                 if (err != null) {
-                    Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    toast(err)
                     return@launch
                 }
                 refreshProfiles()
                 NotificationService.refresh(context)
             }
-            val token = UUID.randomUUID().toString().replace("-", "")
-            var file: File? = null
+            if (text.isNotBlank()) copyToClipboard("TamaBox 提问内容", text)
+            var imageSaved: String? = null
             if (imageUri != null) {
                 busy = true
-                file = withContext(Dispatchers.IO) { prepareShareImage(imageUri, token) }
+                val bytes = withContext(Dispatchers.IO) { compressImage(imageUri) }
                 busy = false
-                if (file == null) {
-                    Toast.makeText(context, "无法读取分享的图片，已改为只填入文字", Toast.LENGTH_SHORT).show()
-                    if (text.isBlank()) {
-                        backToWeb()
-                        return@launch
+                if (bytes != null) {
+                    imageSaved = withContext(Dispatchers.IO) {
+                        ExportFiles.save(context, imageName.ifBlank { "tamabox-share.jpg" }, "image/jpeg", bytes)
                     }
                 }
+                if (imageSaved == null) {
+                    if (text.isBlank()) {
+                        toast("无法读取分享的图片")
+                        cancelShareAsk()
+                        return@launch
+                    }
+                    toast("无法读取分享的图片，已改为只复制文字")
+                }
             }
-            clearPendingShare()
-            pendingShare = PendingShare(token, text, file, imageName.ifEmpty { "shared-image.jpg" })
-            prefillSent = false
-            statusMessage = ""
-            openActiveSite(shareToken = token)
+            val target = key.target.trim().ifBlank { "/" }
+            val url = key.server.trimEnd('/') + if (target.startsWith("/")) target else "/$target"
+            statusMessage = buildString {
+                if (text.isNotBlank()) append("提问文字已复制到剪贴板")
+                if (imageSaved != null) {
+                    if (isNotEmpty()) append("；")
+                    append("图片已保存到 $imageSaved")
+                }
+                append("。请在浏览器打开的提问页粘贴并提交。")
+            }
+            toast(statusMessage)
+            openExternal(Uri.parse(url))
+            backStack.clear()
+            screen = Screen.Main
+            openActiveSite()
         }
     }
 
-    private fun prepareShareImage(uri: Uri, token: String): File? {
-        return runCatching {
-            val dir = File(context.cacheDir, "share_uploads").apply { mkdirs() }
-            dir.listFiles()?.forEach { if (it.isFile) it.delete() }
-            val resolver = context.contentResolver
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                android.util.Log.w("TamaBoxShare", "decode bounds failed for $uri: ${bounds.outWidth}x${bounds.outHeight}")
-                return null
-            }
-            var sample = 1
-            val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxSide / sample > 1600) sample *= 2
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            var bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-            if (bmp == null) {
-                android.util.Log.w("TamaBoxShare", "decode bitmap failed for $uri")
-                return null
-            }
-            val rotation = runCatching {
-                resolver.openInputStream(uri)?.use { input ->
-                    when (ExifInterface(input).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL,
-                    )) {
-                        ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                        ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                        ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                        else -> 0
-                    }
-                } ?: 0
-            }.getOrDefault(0)
-            if (rotation != 0) {
-                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-                if (rotated != bmp) bmp.recycle()
-                bmp = rotated
-            }
-            val out = File(dir, "share_$token.jpg")
-            FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-            bmp.recycle()
-            out
-        }.onFailure { android.util.Log.w("TamaBoxShare", "prepareShareImage failed", it) }.getOrNull()
+    private fun copyToClipboard(label: String, text: String) {
+        runCatching {
+            val cm = context.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+        }
     }
 
-    private fun clearPendingShare() {
-        val old = pendingShare
-        pendingShare = null
-        prefillSent = false
-        old?.imageFile?.let { runCatching { it.delete() } }
-    }
+    /** 把分享图片压缩为 ≤1600px 的 JPEG 字节（保留 EXIF 旋转方向）。 */
+    private fun compressImage(uri: Uri): ByteArray? = runCatching {
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxSide / sample > 1600) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        var bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
+        val rotation = runCatching {
+            resolver.openInputStream(uri)?.use { input ->
+                when (ExifInterface(input).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL,
+                )) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            } ?: 0
+        }.getOrDefault(0)
+        if (rotation != 0) {
+            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            if (rotated != bmp) bmp.recycle()
+            bmp = rotated
+        }
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        bmp.recycle()
+        out.toByteArray()
+    }.getOrNull()
 
     // ── 外部链接直达与扫码 ──────────────────────────────────────────
 
-    /** MainActivity 收到 VIEW intent（tamabox:// 或 https://host/_/...）时调用。 */
     fun handleLinkUri(uri: Uri) {
         val scheme = uri.scheme?.lowercase()
         if (scheme == "tamabox") {
             val target = if (uri.host.equals("open", ignoreCase = true)) uri.getQueryParameter("url") else null
             if (target.isNullOrBlank()) {
-                Toast.makeText(context, "无法识别的客户端链接", Toast.LENGTH_SHORT).show()
+                toast("无法识别的客户端链接")
                 return
             }
             openExternalLink(target)
@@ -774,13 +1810,13 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     /**
-     * 打开外部提问箱链接：只接受 http/https；匹配本机已登录站点（同源）就切站点并直达该页面，
-     * 未登录的站点跳到引导页并提示，不会把任意 URL 塞进 WebView。
+     * 打开外部提问箱链接：只接受 http/https；匹配本机已登录站点（同源）就切站点并
+     * 在原生页面直达题目/投票/首页，绝不加载 WebView。未登录站点提示先行登录。
      */
     fun openExternalLink(raw: String) {
         val safe = KeyFiles.allowedExternalUrl(raw)
         if (safe == null) {
-            Toast.makeText(context, "不支持的链接", Toast.LENGTH_SHORT).show()
+            toast("不支持的链接")
             return
         }
         if (!safe.startsWith("http://", ignoreCase = true) && !safe.startsWith("https://", ignoreCase = true)) {
@@ -789,7 +1825,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
         val target = runCatching { Uri.parse(safe) }.getOrNull()
         if (target == null || target.host.isNullOrEmpty()) {
-            Toast.makeText(context, "链接格式不正确", Toast.LENGTH_SHORT).show()
+            toast("链接格式不正确")
             return
         }
         val list = app.profiles.profiles()
@@ -797,22 +1833,34 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         if (match == null) {
             val msg = "链接对应的站点（${target.host}）尚未在客户端登录，请先登录该站点。"
             statusMessage = msg
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-            pendingUrl = null
+            toast(msg)
+            backStack.clear()
             screen = Screen.Onboarding
             return
         }
         if (match.id != app.profiles.activeId()) {
             val err = app.profiles.activate(match.id)
             if (err != null) {
-                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                toast(err)
                 return
             }
             refreshProfiles()
             NotificationService.refresh(context)
         }
         statusMessage = ""
-        openActiveSite(safe)
+        val seg = target.pathSegments
+        val qid = parseQuestionId(seg)
+        val voteToken = if (seg.size >= 2 && seg[0] == "vote") seg[1] else null
+        backStack.clear()
+        openActiveSite(focusQuestionId = qid, voteToken = voteToken)
+    }
+
+    private fun parseQuestionId(segments: List<String>): Long? {
+        // /_/{domain}/{questionId} 或 /_/{domain}/questions/{questionId}
+        if (segments.size >= 3 && segments[0] == "_") {
+            segments.lastOrNull()?.toLongOrNull()?.let { return it.takeIf { id -> id > 0 } }
+        }
+        return null
     }
 
     private fun sameOrigin(server: String, target: Uri): Boolean {
@@ -828,21 +1876,28 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             effectivePort(s) == effectivePort(target)
     }
 
+    fun openExternal(uri: Uri) {
+        val safe = KeyFiles.allowedExternalUrl(uri.toString()) ?: return
+        runCatching {
+            val intent = if (safe.startsWith("mailto:", ignoreCase = true)) {
+                Intent(Intent.ACTION_SENDTO, Uri.parse(safe))
+            } else {
+                Intent(Intent.ACTION_VIEW, Uri.parse(safe))
+            }
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure { toast("无法打开外部应用") }
+    }
+
     fun openQrScanner() {
-        qrReturnScreen = screen
         statusMessage = ""
-        screen = Screen.QrScanner
+        navigate(Screen.QrScanner)
     }
 
     fun closeQrScanner() {
-        val back = qrReturnScreen
-        qrReturnScreen = null
-        screen = when {
-            back != null -> back
-            app.profiles.active() != null -> Screen.Web(pendingUrl)
-            else -> Screen.Onboarding
+        if (!goBack()) {
+            backStack.clear()
+            screen = if (app.profiles.active() != null) Screen.Main else Screen.Onboarding
         }
-        if (screen is Screen.Web) loadPending()
     }
 
     fun onQrScanned(raw: String) {
@@ -850,16 +1905,16 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         if (text.isEmpty()) return
         val lower = text.lowercase()
         if (lower.startsWith("tamabox://") || lower.startsWith("http://") || lower.startsWith("https://")) {
-            qrReturnScreen = null
+            closeQrScanner()
             handleLinkUri(Uri.parse(text))
             return
         }
         if (runCatching { KeyFiles.parse(text) }.isSuccess) {
-            qrReturnScreen = null
+            closeQrScanner()
             importKeyText(text)
             return
         }
-        Toast.makeText(context, "未识别到提问箱链接", Toast.LENGTH_SHORT).show()
+        toast("未识别到提问箱链接")
         closeQrScanner()
     }
 
@@ -880,7 +1935,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         screenSecurityUpdater = block
     }
 
-    /** 切到后台时由 Activity 调用：开启应用锁且设备支持时进入锁定态。 */
     fun lockNow() {
         if (appLockEnabled && biometricAvailable && !locked) {
             locked = true
@@ -892,7 +1946,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         if (!locked) return
         if (!biometricAvailable) biometricAvailable = checkBiometricAvailable()
         if (!biometricAvailable) {
-            // 设备锁屏被移除时自动放行，避免把用户锁在门外。
             locked = false
             unlockMessage = ""
             return
@@ -934,166 +1987,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         screenSecurityUpdater?.invoke()
     }
 
-    // ── WebView 宿主回调 ────────────────────────────────────────────
-
-    override fun openExternal(uri: Uri) {
-        val safe = KeyFiles.allowedExternalUrl(uri.toString()) ?: return
-        runCatching {
-            val intent = if (safe.startsWith("mailto:", ignoreCase = true)) {
-                Intent(Intent.ACTION_SENDTO, Uri.parse(safe))
-            } else {
-                Intent(Intent.ACTION_VIEW, Uri.parse(safe))
-            }
-            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
-    }
-
-    override fun onFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams) {
-        fileChooserCallback?.onReceiveValue(null)
-        fileChooserCallback = callback
-        val intent = runCatching { params.createIntent() }.getOrNull()
-        val launcher = pickFileLauncher
-        if (intent == null || launcher == null) {
-            fileChooserCallback = null
-            callback.onReceiveValue(null)
-            return
-        }
-        launcher(intent)
-    }
-
-    fun onFileChooserResult(data: Intent?) {
-        val cb = fileChooserCallback ?: return
-        fileChooserCallback = null
-        // 支持多选（FileChooserParams.MODE_OPEN_MULTIPLE）：优先读 clipData，再退回 data。
-        val uris = ArrayList<Uri>()
-        val clip = data?.clipData
-        if (clip != null) {
-            for (i in 0 until clip.itemCount) {
-                clip.getItemAt(i)?.uri?.let { uris.add(it) }
-            }
-        }
-        data?.data?.let { if (uris.isEmpty()) uris.add(it) }
-        cb.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
-    }
-
-    // ── 网页下载 ────────────────────────────────────────────────────
-
-    fun setStoragePermissionRequester(block: (String) -> Unit) {
-        storagePermissionRequester = block
-    }
-
-    override fun onDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
-        if (Downloads.needsLegacyStoragePermission(context)) {
-            pendingDownload = PendingDownload(url, userAgent, contentDisposition, mimeType)
-            requestStoragePermission()
-            return
-        }
-        val name = Downloads.enqueue(context, url, userAgent, contentDisposition, mimeType)
-        val message = if (name != null) "已开始下载：$name" else "无法开始下载"
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-    }
-
-    override fun onSaveBlob(filename: String, mimeType: String, base64: String): Boolean {
-        if (base64.isEmpty()) return false
-        if (Downloads.needsLegacyStoragePermission(context)) {
-            pendingBlob = PendingBlob(filename, mimeType, base64)
-            mainHandler.post { requestStoragePermission() }
-            return true
-        }
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) { Downloads.saveBlob(context, filename, mimeType, base64) }
-            Toast.makeText(
-                context,
-                if (ok) "已保存到下载目录" else "保存文件失败或文件过大",
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
-        return true
-    }
-
-    override fun onDownloadMessage(message: String) {
-        mainHandler.post { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
-    }
-
-    override fun resolveLocalAsset(rawUrl: String): File? =
-        app.staticMirror.resolveLocalAsset(rawUrl, allowedServer)
-
-    override fun onPageFinished(url: String?) {
-        val pending = pendingShare ?: return
-        if (prefillSent) return
-        val path = runCatching { Uri.parse(url ?: "").path }.getOrNull() ?: return
-        // 只在提问箱页面（/_/...）注入，避免登录页/错误页被误填。
-        if (!path.startsWith("/_/")) return
-        prefillSent = true
-        val base = allowedServer
-        val imageUrl = pending.imageFile?.let { "$base/__tamabox_share_image__?t=${pending.token}" }
-        val js = TamaBoxWebView.buildSharePrefillJs(pending.text, imageUrl, pending.imageName)
-        mainHandler.post { webView?.evaluateJavascript(js, null) }
-    }
-
-    override fun resolveTransientAsset(rawUrl: String): File? {
-        val pending = pendingShare ?: return null
-        val file = pending.imageFile ?: return null
-        val server = allowedServer
-        if (server.isEmpty() || !rawUrl.startsWith(server)) return null
-        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return null
-        if (uri.path != "/__tamabox_share_image__") return null
-        if (uri.getQueryParameter("t") != pending.token) return null
-        return file.takeIf { it.exists() }
-    }
-
-    override fun onPrefillResult(ok: Boolean, message: String?) {
-        mainHandler.post {
-            val pending = pendingShare
-            clearPendingShare()
-            if (!ok) {
-                if (!message.isNullOrEmpty()) Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-            } else if (pending != null && (pending.text.isNotEmpty() || pending.imageFile != null)) {
-                Toast.makeText(context, "已填入分享内容，确认后点击提交", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun requestStoragePermission() {
-        val requester = storagePermissionRequester
-        if (requester == null) {
-            pendingDownload = null
-            pendingBlob = null
-            Toast.makeText(context, "需要存储权限才能保存到下载目录", Toast.LENGTH_SHORT).show()
-            return
-        }
-        runCatching { requester(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
-    }
-
-    /** MainActivity 的存储权限请求结果（仅 Android 9 及以下会走到）。 */
-    fun onStoragePermissionResult(granted: Boolean) {
-        val dl = pendingDownload
-        val blob = pendingBlob
-        pendingDownload = null
-        pendingBlob = null
-        if (!granted) {
-            if (dl != null || blob != null) {
-                Toast.makeText(context, "需要存储权限才能保存到下载目录", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
-        dl?.let { d ->
-            val name = Downloads.enqueue(context, d.url, d.userAgent, d.contentDisposition, d.mimeType)
-            val message = if (name != null) "已开始下载：$name" else "无法开始下载"
-            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-        }
-        blob?.let { b ->
-            scope.launch {
-                val ok = withContext(Dispatchers.IO) { Downloads.saveBlob(context, b.filename, b.mimeType, b.base64) }
-                Toast.makeText(
-                    context,
-                    if (ok) "已保存到下载目录" else "保存文件失败或文件过大",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-        }
-    }
-
     // ── 设置与更新 ──────────────────────────────────────────────────
 
     fun updateBackgroundListener(enabled: Boolean) {
@@ -1105,13 +1998,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     fun updatePrivacyLockScreen(enabled: Boolean) {
         Prefs.setPrivacyLockScreenEnabled(context, enabled)
         privacyLockScreen = enabled
-        // 常驻监听通知的锁屏文案随之切换。
         if (backgroundListener) NotificationService.refresh(context)
     }
 
-    // ── 系统状态（电池优化 / 通知权限）──────────────────────────────
-
-    /** 页面回到前台时刷新（用户可能刚在系统设置里改了授权）。 */
     fun refreshSystemStatus() {
         batteryOptimizationIgnored = runCatching {
             context.getSystemService(PowerManager::class.java)
@@ -1119,7 +2008,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }.getOrDefault(false)
         notificationsAllowed = Notifications.canPostNotifications(context)
         biometricAvailable = checkBiometricAvailable()
-        // 设备锁屏被移除后不要把用户锁在门外。
         if (locked && !biometricAvailable) {
             locked = false
             unlockMessage = ""
@@ -1168,6 +2056,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
     }
 
+    operator fun get(s: Screen): Boolean = screen == s
+
     private val updateManager = UpdateManager(context.applicationContext, app.api)
     private var downloadedApk: File? = null
 
@@ -1197,7 +2087,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
     }
 
-    /** 下载更新 APK（镜像回退 + SHA-256 校验由 UpdateManager 负责）。 */
     fun downloadUpdate() {
         if (updateBusy) return
         val st = updateStatus ?: return
@@ -1235,7 +2124,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
     }
 
-    /** 调起系统安装器；未开启「安装未知应用」时先跳到系统授权页。 */
     fun installUpdate() {
         val file = downloadedApk ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
@@ -1257,28 +2145,24 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     /**
      * 通知点击 / 深链：按通知里的站点 ID 切换激活站点并直达题目。
-     * 边界处理：
-     * - 站点已被删除/密钥失效被清理：不把旧题目地址带到别的站点，回到当前站点（或引导页）并提示；
-     * - 通知来自非当前站点：切到该站点后再开页面；
-     * - 目标地址不属于当前站点：openActiveSite 会忽略路径只开站点首页。
+     * 站点已被删除/密钥失效时提示并回到当前站点，不把旧题目路径带到别的站点。
      */
     fun handleDeepLink(profileId: String?, targetUrl: String?) {
         var effectiveTarget = targetUrl
+        var focusId: Long? = null
         if (!profileId.isNullOrEmpty()) {
             val target = app.profiles.profiles().firstOrNull { it.id == profileId }
             if (target == null) {
-                effectiveTarget = null
                 statusMessage = if (app.profiles.active() != null) {
                     "通知对应的站点已不在本机，已打开当前站点。"
                 } else {
                     "通知对应的站点已不在本机，请重新登录站点。"
                 }
+                toast(statusMessage)
                 if (app.profiles.active() != null) {
-                    // Web 页面不展示 statusMessage，用 Toast 明确告诉用户站点已不在本机。
-                    Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+                    backStack.clear()
                     openActiveSite()
                 } else {
-                    pendingUrl = null
                     screen = Screen.Onboarding
                 }
                 return
@@ -1287,34 +2171,35 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 val err = app.profiles.activate(profileId)
                 if (err != null) {
                     statusMessage = err
-                    if (app.profiles.active() != null) openActiveSite() else {
-                        pendingUrl = null
-                        screen = Screen.Onboarding
-                    }
+                    toast(err)
+                    if (app.profiles.active() != null) openActiveSite() else screen = Screen.Onboarding
                     return
                 }
                 refreshProfiles()
                 NotificationService.refresh(context)
             }
         }
-        if (app.profiles.active() != null) {
-            openActiveSite(effectiveTarget)
+        val active = app.profiles.active()
+        if (active != null) {
+            if (!effectiveTarget.isNullOrBlank()) {
+                val raw = effectiveTarget.trim()
+                val full = when {
+                    raw.startsWith("http://", true) || raw.startsWith("https://", true) -> raw
+                    raw.startsWith("/") && !raw.startsWith("//") -> active.server.trimEnd('/') + raw
+                    else -> ""
+                }
+                if (full.isNotEmpty()) focusId = parseQuestionId(Uri.parse(full).pathSegments)
+                effectiveTarget = null
+            }
+            backStack.clear()
+            openActiveSite(focusQuestionId = focusId)
         } else {
             statusMessage = "请先登录站点。"
-            pendingUrl = null
             screen = Screen.Onboarding
         }
     }
 
-    private fun refreshProfiles() {
-        profiles = app.profiles.profiles()
-        activeId = app.profiles.activeId()
-    }
-
     fun dispose() {
-        clearPendingShare()
         scope.cancel()
-        webView?.let { runCatching { it.destroy() } }
-        webView = null
     }
 }

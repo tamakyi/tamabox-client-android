@@ -1,129 +1,115 @@
 # 狼的提问箱 · Android 客户端
 
-基于系统 WebView 的 TamaBox Android 客户端：原生 Kotlin + Jetpack Compose 外壳，直接加载站点箱主后台，
-常驻前台服务通过 SSE / 降级轮询接收新提问并弹出系统通知，点击通知直达题目。
+原生 Kotlin + Jetpack Compose 的 TamaBox Android 客户端：**不再用 WebView 套壳，也不打包网页静态资源**。
+所有业务数据都通过长期设备密钥（`Authorization: Bearer`）直连服务端原生 JSON API（`/api/v1/client/**`），
+与 Windows 客户端（`tamabox-client`）使用同一套接口与语义。后台仍保留 SSE 实时通知、前台服务与 WorkManager 兜底。
 
-> 当前状态：**功能完整的客户端**（本机 + 真机 BKQ-AN10 / Android 17 / WebView 159 已跑通：冷启动自动登录、
-> 网页登录导出密钥拦截、`.tbkey` 导入/分享、扫码授权、SSE/降级轮询/WorkManager 兜底通知、锁屏隐私与每站点独立渠道、
-> 通知点击直达/跨站点切换/站点失效边界、文件上传与网页下载（含 blob 分享卡）、静态资源本地镜像、
-> 检查更新→下载→SHA-256 校验→系统安装器；CI 已配置测试与 Release 发布）。
+> 当前状态：原生 API 重构完成——原生提问箱、回答（Markdown + 单图）、追问回答、私聊、投票管理、探索、
+> 数据洞察、账号/站点设置、设备密钥与两步验证、`.tbkey` 导入与扫码授权、系统分享提问（复制文字/保存图片后用
+> 系统浏览器打开提问页）、深链直达、应用锁与防截屏、检查更新与 APK 安装均已接通；SSE/轮询通知保持原样。
 
-## 与桌面端（Windows）的对应关系
+## 与 Windows 客户端的对齐关系
 
-| 模块 | 桌面端（Go + WebView2） | Android 端（Kotlin） |
+| 模块 | Windows 客户端（Go + Win32） | Android 客户端（Kotlin + Compose） |
 |---|---|---|
-| 密钥文件解析 / 站点地址校验 | `main.go` `parseKeyFile` / `validateServerURL` | `core/KeyFile.kt`（规则一致，含单测） |
-| 多站点配置 | `store.go` `profileManager` | `core/ProfileStore.kt` `ProfileManager` |
-| 本地密钥加密 | `protect_windows.go` DPAPI | `core/ProfileStore.kt` `AndroidSecretCipher`（Android Keystore AES-256-GCM） |
-| 登录落会话 | 本地 127.0.0.1 引导页 POST `/api/v1/client/session` | 原生 `ApiClient.fetchSession` → `SessionBridge` 写 `CookieManager`（无需本地服务） |
-| 新提问通知 | `notifications.go`（SSE 优先 + 10s 轮询 + 2s→60s 退避） | `core/NotificationPoller.kt` + `service/NotificationService.kt`（前台服务 `specialUse`） |
-| 版本检查 / 更新 | `api.go` + `download.go`（GitHub 优先、镜像回退、SHA-256） | `core/ApiClient.kt` + `core/UpdateManager.kt`（安装改为 APK + FileProvider） |
-| 外部链接 / 上传 / 下载 | `externalLinksJS` + WebView2 事件 | `web/TamaBoxWebView.kt` |
-| 桌面标记注入 | `main.go` Init 脚本 `window.__tbDesktopClient` | `WebViewCompat.addDocumentStartJavaScript`（+ 导出密钥拦截脚本） |
+| 数据通道 | `native_api.go` / `explore_api.go` / `insights_api.go` | `core/ClientApi.kt`（`Authorization: Bearer` + JSON，无 Cookie / CSRF / WebView） |
+| 密钥文件与站点校验 | `main.go` `parseKeyFile` / `validateServerURL` | `core/KeyFile.kt`（规则一致，含单测） |
+| 多站点配置 | `store.go` `profileManager` | `core/ProfileStore.kt` `ProfileManager`（Keystore AES-256-GCM 加密） |
+| 登录 | `.tbkey` 导入 / 扫码授权 | 同样支持 `.tbkey` 导入与扫码授权（不再提供内嵌网页登录） |
+| 提问箱 | `ui_questions_windows.go` | `ui/QuestionsUi.kt`：筛选 / 搜索 / 分页 / 回答 / 追问 / 置顶 / 已读 / 私密 / 删除 |
+| 私聊 | `ui_chats_windows.go` | `ui/ChatsUi.kt`：会话列表、消息、图片、发送、拉黑、删除 |
+| 投票 | `ui_votes_windows.go` | `ui/VotesUi.kt`：列表、新建/编辑、发布/结束/删除、结果、CSV 导出 |
+| 探索 | `ui_explore_windows.go` | `ui/ExploreInsightsUi.kt`：搜索、排序、分页、换一批推荐、热门标签、公开投票 |
+| 数据洞察 | `ui_insights_windows.go` | `ui/ExploreInsightsUi.kt`：今日/7 天/30 天/累计、漏斗、趋势、时段、结论 |
+| 设置与安全 | `ui_settings_windows.go` | `ui/SettingsUi.kt`：资料/主题/私聊/功能开关/防护/标签/设备密钥/TOTP/改密/注销 |
+| 新提问通知 | `notifications.go` | `core/NotificationPoller.kt` + 前台服务（SSE 优先 + 10s 轮询降级 + 15 分钟兜底） |
+| 版本检查 / 更新 | `api.go` + `download.go` | `core/ApiClient.kt` + `core/UpdateManager.kt`（APK + SHA-256 + FileProvider） |
 
 ## 目录结构
 
 ```
 app/src/main/java/one/shiroko/tamabox/client/
-├── TamaBoxApplication.kt      # 应用级单例：ProfileManager / ApiClient / BaselineStore
-├── ClientInfo.kt(of Application 同文件) # 版本号与 UA（TamaBoxClient/x.y.z (Android ...)）
-├── MainActivity.kt            # 入口：Compose 外壳、文件选择器、通知/分享/深链 Intent、生物识别、防截屏
+├── TamaBoxApplication.kt        # 应用级单例：ProfileManager / ApiClient / ClientApi / BaselineStore
+├── MainActivity.kt              # Compose 宿主、权限与深链/分享/通知 Intent、生物识别、防截屏
 ├── core/
-│   ├── KeyFile.kt             # 密钥文件解析、server URL 校验、外链白名单
-│   ├── ProfileStore.kt        # Keystore AES-GCM、ProfileStoreFile v2、ProfileManager
-│   ├── ApiClient.kt           # session / scan / notifications / version / GitHub Release
-│   ├── SessionBridge.kt       # OkHttp ↔ WebView CookieManager 桥
-│   ├── NotificationPoller.kt  # SSE + 降级轮询 + 基线持久化 + 401 失效语义
-│   ├── BaselineStore.kt       # SharedPreferences 基线 / 偏好（后台监听、锁屏隐私、应用锁、防截屏）
-│   ├── StaticAssets.kt        # 静态资源本地镜像（内置基线 + 清单校验 + 增量同步）
-│   └── UpdateManager.kt       # APK 下载（镜像 + SHA-256）+ FileProvider 安装
-├── service/
-│   ├── Notifications.kt       # 每站点独立通知渠道、锁屏隐私、通知清理
-│   ├── NotificationService.kt # 前台服务（foregroundServiceType=specialUse）
-│   ├── NotificationFallbackWorker.kt # WorkManager 15 分钟兜底轮询
-│   └── BootReceiver.kt        # 开机恢复监听（可关）
-├── web/
-│   ├── TamaBoxWebView.kt      # WebView 配置、注入脚本、外链/上传/下载、静态镜像拦截
-│   └── Downloads.kt           # DownloadManager + MediaStore blob 另存 + 文件名清洗
+│   ├── KeyFile.kt               # 密钥解析、server URL 校验、外链白名单
+│   ├── ProfileStore.kt          # Keystore AES-GCM、ProfileStoreFile v2、ProfileManager
+│   ├── ClientApi.kt             # 原生 JSON API：profile/questions/chats/votes/settings/keys/TOTP/insights/explore
+│   ├── ApiClient.kt             # 公共端点：扫码 / 通知 / SSE / 版本检查
+│   ├── NotificationPoller.kt    # SSE + 降级轮询 + 基线持久化 + 401 失效语义
+│   ├── VoteResultsFormatter.kt  # 投票结果 JSON → 可读文本
+│   ├── ExportFiles.kt           # CSV / 图片 / .tbkey 写入系统下载目录
+│   ├── BaselineStore.kt         # SharedPreferences 基线 / 偏好
+│   └── UpdateManager.kt         # APK 下载（镜像 + SHA-256）+ FileProvider 安装
+├── service/                     # 通知渠道、前台服务、15 分钟兜底 Worker、开机恢复
 └── ui/
-    ├── AppController.kt       # 状态机与业务编排
-    ├── TamaBoxApp.kt          # Compose 页面（引导 / 网页登录 / 后台 / 站点 / 设置 / 扫码 / 分享提问 / 应用锁）
-    ├── QrScanner.kt           # 相机扫码（CameraX + ZXing，扫箱子二维码 / 题目链接）
-    └── TamaBoxTheme.kt        # 站点同款主色
+    ├── AppController.kt         # 原生导航、登录/站点/通知/更新/应用锁状态与 API 编排
+    ├── TamaBoxApp.kt            # 入口路由、底部导航、引导/扫码/分享提问/应用锁
+    ├── QuestionsUi.kt           # 提问列表与详情（回答/追问/管理）
+    ├── ChatsUi.kt               # 私聊列表与消息页
+    ├── VotesUi.kt               # 投票列表、详情、新建/编辑
+    ├── ExploreInsightsUi.kt     # 探索与数据洞察
+    ├── SettingsUi.kt            # 我的（站点账号设置）+ 客户端设置 + 站点管理
+    ├── CommonUi.kt              # 图片加载、Markdown 渲染、通用卡片/筛选组件
+    ├── QrScanner.kt             # CameraX + ZXing 本地扫码
+    └── TamaBoxTheme.kt          # 站点同款主色
 ```
 
-## 已实现（骨架范围）
+## 已实现功能
 
-- Gradle 9.6.0 + AGP 9.5.3（内置 Kotlin）+ Compose 插件 2.5.0 工程，minSdk 26、targetSdk 36、compileSdk 37.2（minorApiLevel=2，Compose BOM 2026.12.00 要求 ≥37.1）。
-- 多站点配置的增删切换、按 server+token 去重、密钥失效只移除失效站点（与桌面端同语义），Keystore 加密落盘。
-- 登录三条路径全部打通：
-  - 内嵌 WebView 登录站点 → 注入脚本拦截「导出客户端密钥」表单 → 自动保存密钥并进入后台；
-  - 文件选择器 / 系统分享导入 `.tbkey`；
-  - 扫码授权登录：展示站点返回的二维码与倒计时，2 秒轮询授权状态；支持「在浏览器打开确认页」「复制链接」
-    （只有一台设备时可在本机浏览器登录后确认），批准后自动保存密钥并进入站点；过期/拒绝/失效可一键重新获取。
-- 原生 `POST /api/v1/client/session` 换会话 → `CookieManager` 注入 → `WebView` 直达 `/_/<domain>`；
-  通知点击带 `profile_id + target_url`，冷启动/热启动都会先重建会话再直达题目。
-- SSE 优先 + 降级轮询通知器（首次基线、基线持久化、断线指数退避、切站点重连、401 清站点/503 保留）。
-- 前台服务 + 通知渠道（新提问高优先级 / 后台监听低优先级 / 更新提示）；Android 13+ 通知权限请求。
-- WebView 外链拦截（同源内加载、跨域/mailto 交系统）、文件上传 `onShowFileChooser`、GET 下载走 `DownloadManager`。
-- 冷启动已有站点时自动换取会话并加载（带加载遮罩）；失败时显示「无法打开站点」+ 重试 + 客户端设置入口。
-- 原生入口：注入脚本在站点「设置 → 防护设置 → 客户端登录」小节插入「客户端设置」按钮，打开原生设置页
-  （不在网页上叠加悬浮按钮，避免遮挡题目页按钮）；设置页含后台监听开关、检查更新、站点管理/添加/重新登录、
-  版本号与 WebView 内核信息。
-- 检查更新 → 下载更新（直连失败自动切换 4 个镜像）→ SHA-256 校验 → 「安装更新」调起系统安装器；
-  未开启「安装未知应用」时自动跳到系统授权页并提示返回重试。
-- 全面适配 Android 15+ 强制 edge-to-edge：统一避让状态栏/挖孔/导航栏，键盘由 `adjustResize` 处理。
-- 后台保活：设置页新增「后台保活」卡片——电池优化状态与一键关闭（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`）、
-  通知权限状态与设置入口、应用信息/厂商自启动引导；`WorkManager` 每 15 分钟兜底轮询一次新提问（与 SSE 共用基线，
-  通知按题目 ID 去重，关闭后台监听时自动取消）。
-- 首次打开站点时让网页主题跟随系统深浅色（写入 `theme` Cookie；用户之后在站点切换主题则不再覆盖）；
-  WebView 内核低于 111 时在「关于」里提示升级（`color-mix()` 兼容）。
-- 文件上传 / 下载：`onShowFileChooser` 支持多选（`clipData`）；http(s) 附件走 `DownloadManager`（带 WebView Cookie/UA）；
-  分享卡等 JS 生成的 blob（`URL.createObjectURL`）由注入脚本在创建时缓存 Blob、延迟释放，经 Bridge 以 Base64 交给原生
-  写入公共「下载」目录（API 29+ MediaStore，无需权限；API 26-28 申请 `WRITE_EXTERNAL_STORAGE`，`maxSdkVersion=28`）。
-- 通知隐私与多站点渠道：设置页「锁屏隐藏通知内容」开启后 `visibility=PRIVATE` + 通用公开版本（锁屏不显示正文与站点名）；
-  每个站点创建独立渠道 `new_questions_<profileId>`（名称「新提问 · 设备名」），删除站点/密钥失效时同时清理该站点通知与渠道。
-- 静态资源本地镜像（移植桌面端 `baseline.go` + `static_sync.go`）：APK 内置 `assets/baseline`（当前服务端
-  `StaticVersion=20261221a`，37 个文件），启动时解压；后台从站点 `/api/v1/client/version` + `/static/manifest.json`
-  增量同步并逐文件校验 SHA-256，原子切版本；`shouldInterceptRequest` 对同源且 `?v=` 命中本地版本的 `/static/` 请求直接返回
-  （`Cache-Control: immutable`），版本不匹配或未命中自动回源。同步成功 10 分钟/失败 5 分钟后复查。
-- 通知点击边界：`PendingIntent` requestCode 与通知 tag 均按站点隔离（避免多站点同题号互相覆盖跳转参数）；通知对应站点已被
-  删除/失效时提示并回到当前站点（不把旧题目路径带到别站）；点击非当前站点通知会先切站点再直达题目。
-- CI：`.github/workflows/android-ci.yml`（push/PR 单测 + debug 构建）；`android-release.yml`（`v*` tag 构建 release，
-  版本号取自 tag，校验签名、产出 `tamabox-client-android-latest.apk` + `.sha256` 并发布 GitHub Release；需配置
-  `ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD`）。
-- 分享 / 选中文本直接匿名提问：系统分享文字或图片（含多图取第一张）到客户端、或任意 App 选中文本后选「分享到提问箱」，
-  选择目标站点后自动填入提问框（图片先压到 ≤1600px JPEG，经临时同源地址注入 `input.files`，提交沿用网页原流程）。
-  冷启动的分享 Intent 不会被引擎的自动换会话覆盖；图片读取失败时降级为只填文字并提示。
-- 外链直达与相机扫码：`tamabox://open?url=...` / `https://<已登录站点>/_/...` 可直接进站或题目，未登录站点给引导提示；
-  设置页/引导页「扫码打开提问箱」用 CameraX + ZXing 本地解码（不依赖 GMS），扫箱子二维码即可进站。
-- 应用锁与防截屏（设置页开关）：开启应用锁后冷启动或切后台 ≥30 秒返回需指纹/人脸/锁屏密码验证（无可用生物识别时自动放行，
-  避免把自己锁在门外）；开启「禁止截屏与最近任务预览」后加 `FLAG_SECURE`，系统截屏/录屏为黑屏、最近任务卡片空白。
-- 单元测试（17 个）：密钥解析/地址校验/版本比较、多站点存储与 v1 迁移、静态清单摘要/路径校验/大小限制、二维码解码旋转与容错。
+- **完全原生、无 WebView**：移除 `WebView`、`CookieManager` 会话桥、`androidx.webkit` 依赖、JS 注入脚本、
+  下载桥与 `assets/baseline` 静态镜像；APK 不再携带站点 CSS/JS/图片/字体等网页资源。
+- **原生 JSON API**：所有私有接口使用 `Authorization: Bearer <设备密钥>`，不读写 Cookie、不需要 Session / CSRF；
+  错误体透传服务端 `error` / `message`，401 才判定密钥失效并只移除失效站点（503/断网保留密钥），与桌面端一致。
+- **提问箱**：搜索、状态（已回答/待回答）、类型（公开/私密）、已读（已读/未读）、被举报、排序（最新/最早）、
+  分页加载；统计卡片（全部/已回答/未读）。详情页支持 Markdown 渲染、图片、回答（文本 + 单图 multipart）、
+  追问回答、标记已读/未读、置顶、私密/公开、下一个未读、删除。
+- **私聊**：会话分页与未读状态（已拉黑/已关闭/消息数），消息页气泡展示文本与图片，发送文本/单图，拉黑/取消拉黑，删除会话。
+- **投票管理**：状态筛选与分页；新建/编辑（单选/多选/评分/排序/表单，可见范围、投票人范围、结果公开时机、
+  自定义补充、收集上限、起止时间、选项、表单字段）；发布、结束、删除、查看结果、导出 CSV 到下载目录。
+- **探索**：搜索箱主/标签、最新/最早排序、分页、热门标签、推荐箱主「换一批」；点击箱主或公开投票交给系统浏览器打开。
+- **数据洞察**：今日/7 天/30 天/累计的浏览/访客/提问/回答与环比、处理漏斗、关键比率、30 天趋势、24 小时时段、服务端结论。
+- **账号与站点设置**：名称、介绍、语言、邮件通知、Telegram Chat ID、站点主题；私聊上限；
+  提问/私聊/投票功能启用与收集上限、重置计数；审核严格度、防骚扰（仅注册用户提问）、屏蔽词、页面/提问密码、标签与首页展示；
+  修改密码、注销账号。
+- **设备与两步验证**：设备密钥列表与撤销、导出新 `.tbkey`（写入下载目录）、撤销全部其他设备；
+  TOTP 绑定密钥与二维码、确认开启、关闭、重新生成恢复码（恢复码只展示一次，请离线保存）。
+- **Android 客户端设置**：后台监听开关、锁屏隐藏通知、应用锁（生物识别/锁屏密码）、禁止截屏与最近任务预览、
+  电池优化与通知权限入口、应用信息入口、检查更新 → 下载（镜像回退 + SHA-256）→ 系统安装器、站点管理/添加/重新登录、扫码打开提问箱。
+- **登录**：`.tbkey` 文件导入、系统分享 `.tbkey`、扫码授权登录（2 秒轮询、过期/拒绝/已使用等边界、可在浏览器打开确认页）；
+  不再提供内嵌网页登录。
+- **系统分享提问**：分享文字/图片到客户端，选择站点后复制文字到剪贴板（图片压缩至 ≤1600px JPEG 并保存到下载目录），
+  用系统浏览器打开该站点公开提问页，由浏览器粘贴提交；客户端内不加载网页。
+- **深链直达**：`tamabox://open?url=...`、App Links `https://<host>/_/{domain}/{questionId}` 与 `/vote/{token}`
+  在已登录站点内原生直达题目/投票；未登录站点给引导提示。通知点击按 `profile_id + target_url` 切站点并直达题目。
+- **通知**：SSE 优先（Bearer + Last-Event-ID）、失败降级 10 秒轮询与指数退避重连；每站点独立通知渠道、
+  锁屏隐私、通知点击直达；前台服务 + WorkManager 15 分钟兜底（与 SSE 共用基线，按题目 ID 去重）。
+- **安全与系统适配**：Keystore AES-256-GCM 保存多站点密钥；应用锁；FLAG_SECURE；Android 15+ edge-to-edge 避让；
+  Android 13+ 通知权限请求；Android 9 及以下导出文件写入应用专属下载目录。
+- **单元测试**：密钥解析/地址校验、多站点存储与 v1 迁移、更新包校验、二维码解码、导出文件名清洗与投票结果格式化（21 个，`testDebugUnitTest` 通过）。
 
-## 内置静态基线更新
+## 界面与交互（1.0.2 重设计）
 
-`assets/baseline/version.txt` 必须等于服务端 `internal/conf/static.go` 的 `StaticVersion`；把服务端 `static/` 中
-`static/fs.go` 之外的文件（与服务端 `static/fs.go` embed 清单一致，跳过 `_` 开头文件）复制到
-`app/src/main/assets/baseline/static/`，同步更新 `version.txt`。基线只是一份「首屏离线兜底」，
-服务端静态版本变化后客户端会通过 manifest 增量同步新版本，无需发版。
-
-## 后续可选优化
-
-- 通知分站点「免打扰时段」；多账号同时后台监听（当前同一时间只轮询激活站点）。
-- 静态资源镜像支持仅 Wi-Fi 同步开关；素材大到需要断点续传时再考虑分片。
+- 采用暖白纸面 / 深墨底的编辑式视觉语言：细描边卡片、统一圆角与留白、主色只用于选中态和关键操作；内置矢量图标替代汉字图标。
+- 底部导航使用图标 + 文字：提问 / 私聊 / 投票 / 探索 / 我的；各页统一使用带标题、副标题和图标操作的顶部栏。
+- 提问页只保留搜索框、筛选入口和三段式状态（全部 / 待回答 / 已回答）；类型、已读状态、排序、被举报等次级筛选收进底部面板，通过「筛选」一次性应用，不再长期占据屏幕。
+- 提问详情默认只读展示提问与回答；回答编辑器默认收起，通过「写回答 / 编辑回答」展开；置顶、私密、已读、下一个未读、删除等操作收进右上角「更多」菜单，避免按钮行被横向截断。
+- 私聊消息按气泡对齐显示，打开会话自动滚动到最新消息；输入栏改为紧凑的单行输入框 + 图片按钮 + 发送图标，图片选择与字数提示不再长期占用空间。
+- 投票结果使用结构化卡片与进度条渲染（选项、评分、排名、自定义补充、表单字段、文本回答），表单字段缺失的百分比会按有效回答数补算；投票操作收进「更多」菜单。
+- 「我的」改为聚合首页：顶部展示头像、名称、站点标识与数据洞察入口，下方按「账号与站点 / 客户端」分组列出设置入口，点击进入独立子页面（账号资料、私聊设置、功能管理、安全与防护、设备与两步验证、账号与安全、客户端与通知、关于与入口）。
+- 数据洞察改为 2×2 概览卡 + 关键比率 + 处理漏斗 + 完整 30 天 / 24 小时柱状图 + 数据结论；大数字不再相互挤压。
 
 ## 构建
 
 要求：JDK 17+（本仓库在 JDK 25 下验证）、Android SDK（`platforms;android-37.2`、`build-tools;37.0.0`）。
-首次构建需下载 Gradle 9.6.0 与依赖；国内网络较慢时可从 `https://mirrors.cloud.tencent.com/gradle/gradle-9.6.0-bin.zip` 手动获取，或给 Gradle 配置镜像。
+Gradle 9.6.0；AGP 9.5.3（内置 Kotlin）、Compose BOM 2026.12.00、minSdk 26、targetSdk 36、compileSdk 37.2。
 
 ```bash
-# 本地调试（Debug 允许 10.0.2.2 / localhost 明文，便于连本地 TamaBox 实例）
+# 本地调试（Debug 允许 10.0.2.2 / localhost 明文）
 ./gradlew :app:assembleDebug
+./gradlew :app:testDebugUnitTest
 
-# 发布（需环境变量或仓库根 keystore.properties 提供签名：
-# ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）
+# 发布（环境变量或仓库根 keystore.properties 提供签名）
 ./gradlew :app:assembleRelease
 ```
 
@@ -135,42 +121,44 @@ Release 构建需要签名密钥，通过 4 个 GitHub 仓库 secrets 注入（*
 用 `scripts/gen-release-keystore.sh` 一次生成 keystore 并导出全部所需值：
 
 ```bash
-# 仓库根目录执行，交互式输入密码（Git Bash / Linux / macOS 均可）
 ./scripts/gen-release-keystore.sh
-
-# 已有 keystore 时只导出（不会覆盖，避免误换签名）
 ./scripts/gen-release-keystore.sh ./release-keystore/tamabox-release.jks
-
-# 非交互式（密码走环境变量，注意不要写进脚本或提交）
 KEYSTORE_PASSWORD='...' KEY_PASSWORD='...' KEY_ALIAS='tamabox' \
   ./scripts/gen-release-keystore.sh ./release-keystore/tamabox-release.jks
 ```
 
-脚本会输出 4 个 secrets 的值，在 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret** 逐项添加：
+在 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret** 逐项添加：
 
 | Secret | 说明 |
 |---|---|
-| `ANDROID_KEYSTORE_BASE64` | keystore 的 Base64 文本（脚本自动 `base64 -w0` 等价输出） |
+| `ANDROID_KEYSTORE_BASE64` | keystore 的 Base64 文本 |
 | `ANDROID_KEYSTORE_PASSWORD` | keystore 库密码 |
 | `ANDROID_KEY_ALIAS` | 密钥别名（默认 `tamabox`） |
 | `ANDROID_KEY_PASSWORD` | 密钥密码 |
 
-另外脚本会输出 SHA-256 证书指纹，填到服务端 `conf/app.ini` 的 `[client] android_cert_fingerprints`
-（无冒号格式即可），否则 Android App Links 验证不过、`https://...` 链接不会自动打开客户端。
+脚本会输出 SHA-256 证书指纹，填到服务端 `conf/app.ini` 的 `[client] android_cert_fingerprints`
+（无冒号格式即可），否则 Android App Links 验证不过。
 
-**重要**：
-- `*.jks` / `keystore.properties` 已被 `.gitignore` 排除，不会进仓库；但请把 keystore **离线备份**一份。
-- 签名证书一旦发布就绝不能更换，否则老用户无法升级（只能卸载重装、数据全丢）。
-- Gitea 只作代码存储，CI 在 GitHub 跑；Gitea 上配的 secrets 不会同步到 GitHub，两边独立。
+**重要**：`*.jks` / `keystore.properties` 已被 `.gitignore` 排除；请离线备份 keystore。签名证书一旦发布不能更换。
 
-## 服务端配合（已完成的服务端改动）
+## 服务端配合
 
-- `GET /api/v1/client/version?platform=android`（或 UA 含 `TamaBoxClient/` + `Android`）
-  返回 `[client]` 配置段的 `android_latest_version / android_min_version / android_download_url / android_checksum_url`，
-  不配置时为空、不回落到 Windows 版本；默认请求保持 Windows 既有字段不变。
-- 站点首页新增 Android APK 下载按钮（指向本仓库 Release 固定直链）。
-- `GET /.well-known/assetlinks.json` 输出 Android App Links 校验文件；在 `[client]` 配置段设置
-  `android_cert_fingerprints`（发布签名证书 SHA-256，冒号/无冒号均可，多个逗号/分号/空白分隔）后，
-  `https://<域名>/_/...` 与 `/vote/...` 链接可自动打开客户端；未配置时返回 404（不误报空指纹）。客户端默认校验
-  `box.shiroko.one`，构建时可用 `-PtamaboxAppLinkHost=<域名>` 覆盖；未通过验证时自定义 `tamabox://` 深链仍可用。
-- 认证、通知、扫码、导出密钥端点完全复用现有服务端实现，无需改动。
+客户端依赖 `TamaBox` 服务端（当前主线的 `internal/route/route.go`）已提供的原生接口，无需为本次 Android 重构再改服务端：
+
+- 登录：`POST /api/v1/client/scan/start`、`GET /api/v1/client/scan/{code}`（一次性下发 `.tbkey`）。
+- 提问：`GET/POST /api/v1/client/profile`、`/questions`、`/questions/{id}`、`/answer`、`/follow-ups/{id}/answer`、
+  `read|unread|pin|next-unread|private|public|delete`。
+- 私聊：`/chats`、`/chats/{token}`、`/messages`、`/block`、`/delete`。
+- 投票：`/votes` 增删改查、`publish|close|delete|results|export`。
+- 设置与安全：`/settings`、`/settings/profile|password|theme|chat|features/update|features/reset-quota|security/*|tags`、
+  `/client-keys`、`/settings/totp/*`、`/settings/deactivate`。
+- 洞察：`GET /api/v1/client/insights`；探索：公开接口 `GET /api/v1/explore`、`/api/v1/explore/random`。
+- 通知与更新：`/api/v1/client/notifications`、`/notifications/stream`、`/api/v1/client/version?platform=android`。
+- 服务端 `[client]` 段的版本、下载地址、校验地址与 App Links 指纹配置与桌面端共用；客户端 UA 为
+  `TamaBoxClient/<version> (Android <release>; <model>)`。
+
+### 为什么不再内置网页静态基线
+
+旧版为 WebView 首屏离线兜底内置了 `assets/baseline`（站点 CSS/JS/图片）并启动静态同步。原生 API 重构后
+不再渲染网页，也就不再需要这些资源与 `static/manifest.json` 同步流程；这直接减少了 APK 体积、启动时的网络请求
+与网页资源调用。图片（提问/回答/私聊/头像）仍按需从站点 URL 加载，并在内存中做 LRU 缓存。

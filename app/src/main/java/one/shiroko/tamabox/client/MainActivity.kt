@@ -26,35 +26,20 @@ class MainActivity : FragmentActivity() {
     /** 应用切到后台的时间点；离开不足 30 秒返回不锁（避免选图/跳系统设置回来就弹验证）。 */
     private var backgroundAt = 0L
 
-    private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        controller.onFileChooserResult(if (result.resultCode == RESULT_OK) result.data else null)
-    }
-
     private val keyFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) controller.importKeyFromUri(uri)
-    }
-
-    // 仅 Android 9 及以下保存到公共下载目录需要（HTTP 下载 / blob 分享卡另存）。
-    private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        controller.onStoragePermissionResult(granted)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Android 15+ 强制 edge-to-edge（targetSdk 36 无法退出）：显式声明并让 Compose 根容器
-        // 统一处理 systemBars / cutout 内边距，避免标题栏、WebView 顶部被状态栏压住。
+        // 统一处理 systemBars / cutout 内边距，避免原生页面被状态栏压住。
         enableEdgeToEdge()
         // 外部分享/深链/通知点击冷启动时，落地页由 handleIntent 决定；
-        // 控制器初始化若同时自动换会话，异步完成时会把分享页或引导页覆盖掉。
+        // 控制器初始化若同时自动加载站点，异步完成时会把分享页或引导页覆盖掉。
         controller = AppController(this, skipAutoOpen = isExternalEntryIntent(intent))
-        controller.setPickFileLauncher { intent ->
-            runCatching { filePicker.launch(intent) }
-        }
         controller.setPickKeyFileLauncher {
             runCatching { keyFilePicker.launch(arrayOf("*/*")) }
-        }
-        controller.setStoragePermissionRequester { permission ->
-            runCatching { storagePermission.launch(permission) }
         }
         controller.setUnlockRequester { showBiometricPrompt() }
         controller.setScreenSecurityUpdater { applyScreenSecurity() }
@@ -114,7 +99,7 @@ class MainActivity : FragmentActivity() {
                 } else if (!text.isNullOrBlank()) {
                     controller.handleShareContent(text, null, null)
                 } else {
-                    // 空的分享 Intent：回到当前站点，避免 Web 页没有 pendingUrl 而空白。
+                    // 空的分享 Intent：回到当前站点。
                     controller.openActiveSite()
                 }
                 clearShareExtras(intent)

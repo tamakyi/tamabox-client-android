@@ -1,5 +1,6 @@
 package one.shiroko.tamabox.client.service
 
+import android.annotation.SuppressLint
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -145,6 +146,7 @@ object Notifications {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun showNewQuestions(context: Context, profile: KeyFile, summary: NotificationSummary) {
         if (!canPostNotifications(context)) return
         val channelId = ensureProfileChannel(context, profile)
@@ -191,13 +193,14 @@ object Notifications {
         runCatching { NotificationManagerCompat.from(context).notify(notificationTag(profile), id, builder.build()) }
     }
 
+    @SuppressLint("MissingPermission")
     fun showSessionInvalid(context: Context, hasRemainingSite: Boolean) {
         if (!canPostNotifications(context)) return
         val title = APP_TITLE
         val body = if (hasRemainingSite) {
             "当前站点登录已失效，已切换到其他站点。"
         } else {
-            "客户端登录已失效，请重新导入密钥文件或网页登录。"
+            "客户端登录已失效，请重新导入密钥文件或扫码授权登录。"
         }
         val open = PendingIntent.getActivity(
             context,

@@ -56,18 +56,9 @@ data class NotificationSummary(
     val latest: NotificationItem?,
 )
 
-/** POST /api/v1/client/session 的结果。invalid=true 才允许清理本地密钥。 */
-data class SessionResult(
-    val ok: Boolean,
-    val invalid: Boolean,
-    val setCookies: List<String>,
-    val location: String,
-    val message: String,
-)
-
 /**
- * TamaBox 客户端端点封装（移植自桌面端 api.go + notifications.go + static_sync.go 的网络部分）。
- * 只使用服务端现有客户端端点：session / scan / notifications / notifications/stream / version。
+ * TamaBox 客户端公共端点封装（扫码登录 / 通知 / 版本检查）。
+ * 业务数据统一走 [ClientApi] 的 /api/v1/client/ 原生 JSON API。
  */
 class ApiClient(
     val userAgent: String,
@@ -82,12 +73,6 @@ class ApiClient(
     /** SSE 长连接专用：不能把 readTimeout 设太短，服务端每 25s 发心跳，75s 容忍两次丢包。 */
     private val sseHttp: OkHttpClient = http.newBuilder()
         .readTimeout(75, TimeUnit.SECONDS)
-        .build()
-
-    /** 会话建立不自动跟随 303：需要读取 Set-Cookie 与 Location（站内首页路径）。 */
-    private val noRedirectHttp: OkHttpClient = http.newBuilder()
-        .followRedirects(false)
-        .followSslRedirects(false)
         .build()
 
     private fun url(server: String, path: String): String = server.trimEnd('/') + path
@@ -167,39 +152,6 @@ class ApiClient(
         }
     }
 
-    /** 用长期设备密钥换取普通会话 Cookie（POST /api/v1/client/session，不跟随重定向）。 */
-    fun fetchSession(server: String, token: String, target: String = ""): SessionResult {
-        val form = FormBody.Builder().add("token", token).apply {
-            if (target.isNotEmpty()) add("to", target)
-        }.build()
-        val req = builder(url(server, "/api/v1/client/session")).post(form).build()
-        return try {
-            noRedirectHttp.newCall(req).execute().use { resp ->
-                val setCookies = resp.headers("Set-Cookie")
-                val location = resp.header("Location") ?: ""
-                val code = resp.code
-                val body = resp.body?.string().orEmpty()
-                when {
-                    code == 401 || location.startsWith("/reset-key/") ->
-                        SessionResult(false, true, setCookies, location, "客户端密钥无效或已过期")
-                    code == 400 || code == 403 ->
-                        SessionResult(false, false, emptyList(), location, body.ifBlank { "站点返回 HTTP $code" })
-                    code in 200..399 -> if (setCookies.isEmpty() && code == 303) {
-                        SessionResult(false, false, emptyList(), location, "站点未下发会话 Cookie")
-                    } else {
-                        SessionResult(true, false, setCookies, location, "")
-                    }
-                    code == 503 ->
-                        SessionResult(false, false, emptyList(), location, "服务暂不可用，请稍后重试")
-                    else ->
-                        SessionResult(false, false, emptyList(), location, "站点返回 HTTP $code")
-                }
-            }
-        } catch (e: IOException) {
-            SessionResult(false, false, emptyList(), "", "网络不可用或站点无法访问")
-        }
-    }
-
     /**
      * 轮询新提问摘要（降级路径 / 基线）。after=null 表示只取基线。
      * 401 抛 KeyInvalidException；其他失败抛 ApiException。
@@ -253,38 +205,6 @@ class ApiClient(
             throw ApiException("SSE 不可用（HTTP $code）")
         }
         return resp
-    }
-
-    /**
-     * 读取同源 GET 资源的原始字节（静态资源清单 / 单个资源）。
-     * 超过 maxBytes 立即中止，防止异常响应拖垮内存；非 200 抛 ApiException。
-     */
-    @Throws(IOException::class)
-    fun httpGetBytes(url: String, maxBytes: Long): ByteArray {
-        val req = builder(url).get().build()
-        try {
-            http.newCall(req).execute().use { resp ->
-                if (resp.code != 200) throw ApiException("站点返回 HTTP ${resp.code}")
-                val body = resp.body ?: throw ApiException("站点响应为空")
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var total = 0L
-                body.byteStream().use { input ->
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > maxBytes) throw ApiException("站点响应过大")
-                        out.write(buf, 0, n)
-                    }
-                }
-                return out.toByteArray()
-            }
-        } catch (e: ApiException) {
-            throw e
-        } catch (e: IOException) {
-            throw ApiException("网络不可用或站点无法访问")
-        }
     }
 
     /** 站点版本接口（Android 平台）：Android 客户端也先查 GitHub Release，站点作为兜底与 min_version 来源。 */
