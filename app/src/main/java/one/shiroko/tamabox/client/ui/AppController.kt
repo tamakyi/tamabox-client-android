@@ -315,6 +315,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     private var pendingFocusQuestionId: Long? = null
     private var pendingVoteToken: String? = null
+    private var exploreJob: Job? = null
+    private var exploreRequestSeq = 0L
 
     init {
         refreshSystemStatus()
@@ -368,6 +370,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     private fun resetWorkspace() {
+        exploreJob?.cancel()
+        exploreJob = null
+        exploreRequestSeq += 1
         workspaceError = ""
         workspaceLoading = false
         profile = null
@@ -1050,7 +1055,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun applyExploreSort(sort: String) {
-        if (exploreSort == sort) return
         exploreSort = if (sort == "oldest") "oldest" else "latest"
         explorePage = 1
         loadExplore()
@@ -1071,25 +1075,32 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun loadExplore() {
         val key = app.profiles.active() ?: return
-        if (exploreLoading) return
         exploreLoading = true
         exploreError = ""
         val server = key.server
-        scope.launch {
+        val query = exploreQuery
+        val sort = exploreSort
+        val page = explorePage
+        val requestId = ++exploreRequestSeq
+        // 筛选条件变化时取消旧请求，避免旧结果覆盖新筛选，也避免加载中被丢弃。
+        exploreJob?.cancel()
+        exploreJob = scope.launch {
             try {
                 val data = withContext(Dispatchers.IO) {
-                    app.clientApi.explore(server, exploreQuery, exploreSort, explorePage)
+                    app.clientApi.explore(server, query, sort, page)
                 }
-                if (!isCurrent(key)) return@launch
+                if (!isCurrent(key) || requestId != exploreRequestSeq) return@launch
                 explore = data
                 explorePage = data.page
+                exploreSort = data.sort.ifBlank { sort }
+                exploreQuery = data.keyword
                 exploreLoaded = true
                 exploreLoading = false
                 exploreError = ""
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (!isCurrent(key)) return@launch
+                if (!isCurrent(key) || requestId != exploreRequestSeq) return@launch
                 exploreLoading = false
                 exploreError = e.message ?: "加载探索页失败"
                 toast(exploreError)

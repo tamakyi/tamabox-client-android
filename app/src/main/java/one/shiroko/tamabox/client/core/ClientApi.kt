@@ -492,6 +492,14 @@ data class UploadImage(
     val bytes: ByteArray,
 )
 
+/** 探索公开接口的查询参数（与 Windows 客户端 explore_api.go 对齐）。 */
+internal fun buildExploreQuery(queryText: String, sort: String, page: Int): Map<String, String?> =
+    linkedMapOf(
+        "q" to queryText.trim().ifBlank { null },
+        "sort" to sort.takeIf { it == "oldest" || it == "latest" },
+        "page" to page.takeIf { it > 1 }?.toString(),
+    )
+
 // ───────────────────────── API 客户端 ─────────────────────────
 
 /**
@@ -1108,12 +1116,8 @@ class ClientApi(private val userAgent: String) {
     )
 
     fun explore(server: String, queryText: String, sort: String, page: Int): ExploreData {
-        val q = linkedMapOf<String, String?>(
-            "q" to queryText.trim().ifBlank { null },
-            "sort" to sort.takeIf { it == "oldest" || it == "latest" },
-            "page" to page.takeIf { it > 1 }?.toString(),
-        )
-        val data = exploreData(server, q) as? JSONObject ?: throw ApiException("站点返回的数据格式无效")
+        val data = exploreData(server, buildExploreQuery(queryText, sort, page)) as? JSONObject
+            ?: throw ApiException("站点返回的数据格式无效")
         return ExploreData(
             users = data.arr("users").mapObjects(::parseExploreUser),
             keyword = data.optText("keyword"), sort = data.optText("sort").ifBlank { "latest" },

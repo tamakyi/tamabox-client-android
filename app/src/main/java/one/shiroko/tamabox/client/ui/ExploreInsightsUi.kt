@@ -54,6 +54,8 @@ import one.shiroko.tamabox.client.core.Insights
 @Composable
 fun ExploreScreen(c: AppController) {
     var query by rememberSaveable { mutableStateOf(c.exploreQuery) }
+    // 点击热门标签或搜索后，把控制器的查询词同步回输入框。
+    LaunchedEffect(c.exploreQuery) { query = c.exploreQuery }
     val server = c.profiles.firstOrNull { it.id == c.activeId }?.server.orEmpty()
     val focus = LocalFocusManager.current
     Column(Modifier.fillMaxSize()) {

@@ -438,13 +438,7 @@ fun Pill(
 ) {
     val bg = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
     val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-    Surface(
-        modifier = modifier.then(
-            if (onClick != null) Modifier.clip(RoundedCornerShape(50)).clickable { onClick() } else Modifier,
-        ),
-        shape = RoundedCornerShape(50),
-        color = bg,
-    ) {
+    val label: @Composable () -> Unit = {
         Text(
             text,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -452,6 +446,24 @@ fun Pill(
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = fg,
             maxLines = 1,
+        )
+    }
+    // 使用 Surface(onClick=...) 的可点击重载，避免依赖外层 Modifier.clickable 与
+    // Surface 内部 pointerInput 的处理顺序，确保真机点击/无障碍操作稳定触发。
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier,
+            shape = RoundedCornerShape(50),
+            color = bg,
+            content = label,
+        )
+    } else {
+        Surface(
+            modifier = modifier,
+            shape = RoundedCornerShape(50),
+            color = bg,
+            content = label,
         )
     }
 }
