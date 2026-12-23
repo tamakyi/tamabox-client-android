@@ -86,7 +86,11 @@ fun ExploreScreen(c: AppController) {
                         },
                         trailingIcon = if (query.isNotEmpty()) {
                             {
-                                IconButton(onClick = { query = "" }) {
+                                IconButton(onClick = {
+                                    query = ""
+                                    // 若当前有生效中的搜索/标签筛选，清空输入框时同时恢复全部结果。
+                                    if (c.exploreQuery.isNotBlank()) c.searchExplore("")
+                                }) {
                                     Icon(AppIcons.Close, contentDescription = "清空搜索", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                                 }
                             }
