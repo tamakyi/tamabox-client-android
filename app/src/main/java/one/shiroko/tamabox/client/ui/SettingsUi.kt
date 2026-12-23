@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,8 +68,9 @@ import one.shiroko.tamabox.client.core.KeyFiles
 import org.json.JSONObject
 
 @Composable
-fun MeScreen(c: AppController) {
+fun MeScreen(c: AppController, hubScrollState: ScrollState) {
     var section by rememberSaveable { mutableStateOf("") }
+    // 滚动状态由 MainScaffold 持有：切换子页面或 Tab 后都能保留“我的”列表位置。
     BackHandler(enabled = section.isNotEmpty()) { section = "" }
     val sectionTitle = when (section) {
         "profile" -> "账号与资料"
@@ -78,7 +80,7 @@ fun MeScreen(c: AppController) {
         "device" -> "设备与两步验证"
         "account" -> "账号与安全"
         "client" -> "客户端与通知"
-        "about" -> "关于与站点"
+        "about" -> "关于与更新"
         else -> ""
     }
     if (section.isNotEmpty()) {
@@ -126,7 +128,7 @@ fun MeScreen(c: AppController) {
             return@Column
         }
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(hubScrollState).padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             TCard {
@@ -185,11 +187,11 @@ fun MeScreen(c: AppController) {
 
             SectionTitle("客户端")
             SettingsGroupCard {
-                SettingRow(AppIcons.Bell, "通知与隐私", "后台监听、锁屏隐藏、应用锁、禁止截屏、后台保活与更新") { section = "client" }
+                SettingRow(AppIcons.Bell, "通知与隐私", "后台监听、锁屏隐藏、应用锁、禁止截屏、后台保活") { section = "client" }
                 SettingDivider()
                 SettingRow(AppIcons.Question, "站点管理", "切换 / 删除站点、添加或重新登录") { c.openProfiles() }
                 SettingDivider()
-                SettingRow(AppIcons.Info, "关于与入口", "版本号、站点地址、扫码打开提问箱") { section = "about" }
+                SettingRow(AppIcons.Info, "关于与更新", "版本更新、站点地址、扫码打开提问箱") { section = "about" }
             }
             Spacer(Modifier.height(18.dp))
         }
@@ -789,27 +791,6 @@ private fun ClientAppSettingsSection(c: AppController) {
             Text("兜底：系统每 15 分钟调度一次检查新提问（需联网，前台服务正常时不重复提醒）。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         TCard {
-            SectionTitle("客户端更新")
-            if (c.updateMessage.isNotEmpty()) Text(c.updateMessage, style = MaterialTheme.typography.bodySmall)
-            val snap = c.updateSnapshot
-            if (c.updateBusy && snap != null) {
-                if (snap.percent in 0..100) {
-                    LinearProgressIndicator(progress = { snap.percent / 100f }, modifier = Modifier.fillMaxWidth())
-                } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { c.checkUpdate() }, enabled = !c.busy && !c.updateBusy, modifier = Modifier.weight(1f)) { Text("检查更新") }
-                val st = c.updateStatus
-                if (c.updateReady) {
-                    Button(onClick = { c.installUpdate() }, enabled = !c.updateBusy, modifier = Modifier.weight(1f)) { Text("安装更新") }
-                } else if (st != null && st.updateAvailable && st.downloadUrl.isNotEmpty()) {
-                    OutlinedButton(onClick = { c.downloadUpdate() }, enabled = !c.updateBusy, modifier = Modifier.weight(1f)) { Text("下载 ${st.latest}") }
-                }
-            }
-        }
-        TCard {
             SectionTitle("站点管理")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { c.openProfiles() }, modifier = Modifier.weight(1f)) { Text("管理站点") }
@@ -831,6 +812,27 @@ private fun AboutSection(c: AppController) {
             SectionTitle("狼的提问箱 · Android 客户端")
             Text("版本：${ClientInfo.versionName()}", style = MaterialTheme.typography.bodyMedium)
             Text("数据通道：原生 JSON API 直连（/api/v1/client/），不加载 WebView 或静态网页资源。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TCard {
+            SectionTitle("客户端更新")
+            if (c.updateMessage.isNotEmpty()) Text(c.updateMessage, style = MaterialTheme.typography.bodySmall)
+            val snap = c.updateSnapshot
+            if (c.updateBusy && snap != null) {
+                if (snap.percent in 0..100) {
+                    LinearProgressIndicator(progress = { snap.percent / 100f }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { c.checkUpdate() }, enabled = !c.busy && !c.updateBusy, modifier = Modifier.weight(1f)) { Text("检查更新") }
+                val st = c.updateStatus
+                if (c.updateReady) {
+                    Button(onClick = { c.installUpdate() }, enabled = !c.updateBusy, modifier = Modifier.weight(1f)) { Text("安装更新") }
+                } else if (st != null && st.updateAvailable && st.downloadUrl.isNotEmpty()) {
+                    OutlinedButton(onClick = { c.downloadUpdate() }, enabled = !c.updateBusy, modifier = Modifier.weight(1f)) { Text("下载 ${st.latest}") }
+                }
+            }
         }
         TCard {
             SectionTitle("快捷入口")

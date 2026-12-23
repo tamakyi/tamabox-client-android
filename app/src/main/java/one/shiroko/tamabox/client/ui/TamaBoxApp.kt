@@ -129,6 +129,8 @@ fun TamaBoxApp(controller: AppController) {
 
 @Composable
 private fun MainScaffold(c: AppController) {
+    // 提升到 MainScaffold：在设置子页或 Tab 间切换后仍保留“我的”滚动位置。
+    val meScrollState = rememberScrollState()
     val items = listOf(
         Triple(TAB_QUESTIONS, AppIcons.Question, "提问"),
         Triple(TAB_CHATS, AppIcons.Chat, "私聊"),
@@ -170,7 +172,7 @@ private fun MainScaffold(c: AppController) {
                 TAB_CHATS -> ChatsScreen(c)
                 TAB_VOTES -> VotesScreen(c)
                 TAB_EXPLORE -> ExploreScreen(c)
-                TAB_ME -> MeScreen(c)
+                TAB_ME -> MeScreen(c, meScrollState)
             }
         }
     }
