@@ -546,10 +546,15 @@ class ClientApi(private val userAgent: String) {
             throw ApiException("网络不可用或站点无法访问")
         }
         resp.use {
-            val raw = runCatching { it.body?.bytes() ?: ByteArray(0) }.getOrElse { _ ->
+            if (it.code == 401) throw KeyInvalidException("客户端密钥无效或已过期")
+            val limit = if (it.code in 200..299) 16L * 1024 * 1024 else 256L * 1024
+            val raw = try {
+                readLimited(it.body, limit)
+            } catch (e: ApiException) {
+                throw e
+            } catch (e: IOException) {
                 throw ApiException("读取站点响应失败")
             }
-            if (it.code == 401) throw KeyInvalidException("客户端密钥无效或已过期")
             if (it.code !in 200..299) {
                 val text = raw.toString(Charsets.UTF_8)
                 val message = runCatching {
@@ -559,6 +564,24 @@ class ClientApi(private val userAgent: String) {
                 throw ApiException(message.ifBlank { "站点返回 HTTP ${it.code}" })
             }
             return raw
+        }
+    }
+
+    /** 限制响应体大小，避免异常/恶意服务端返回超大响应拖垮客户端内存。 */
+    private fun readLimited(body: okhttp3.ResponseBody?, maxBytes: Long): ByteArray {
+        val input = body?.byteStream() ?: return ByteArray(0)
+        input.use { stream ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) throw ApiException("站点响应过大")
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
         }
     }
 

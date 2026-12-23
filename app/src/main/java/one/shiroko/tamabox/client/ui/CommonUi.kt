@@ -66,7 +66,13 @@ import java.util.concurrent.TimeUnit
 // ───────────────────────── 图片加载（原生，不依赖 WebView） ─────────────────────────
 
 private object ImageCache {
-    private val memory = LruCache<String, ImageBitmap>(64)
+    private const val MAX_DIMENSION = 1400
+    private const val MAX_CACHE_BYTES = 48 * 1024 * 1024
+
+    // 按解码后的像素字节数计量，避免图片数量不多但分辨率很大时 OOM。
+    private val memory = object : LruCache<String, ImageBitmap>(MAX_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
+    }
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -81,9 +87,28 @@ private object ImageCache {
             val req = Request.Builder().url(url).header("User-Agent", "TamaBoxClient-Android").build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val bytes = resp.body?.bytes() ?: return null
-                if (bytes.size > 12 * 1024 * 1024) return null
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                val stream = resp.body?.byteStream() ?: return null
+                val bytes = stream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > 12L * 1024 * 1024) return null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+                var sample = 1
+                val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxSide / sample > MAX_DIMENSION) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
             }
         }.getOrNull()?.also { memory.put(url, it) }
     }
@@ -484,22 +509,24 @@ fun SegmentedPills(
         Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             options.forEach { (value, label) ->
                 val sel = value == selected
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (sel) MaterialTheme.colorScheme.surface else Color.Transparent)
-                        .clickable(enabled = !sel) { onSelect(value) }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
+                Surface(
+                    onClick = { if (!sel) onSelect(value) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (sel) MaterialTheme.colorScheme.surface else Color.Transparent,
                 ) {
-                    Text(
-                        label,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }

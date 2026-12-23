@@ -315,8 +315,16 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     private var pendingFocusQuestionId: Long? = null
     private var pendingVoteToken: String? = null
+    private var questionsJob: Job? = null
+    private var questionsRequestSeq = 0L
+    private var chatsJob: Job? = null
+    private var chatsRequestSeq = 0L
+    private var votesJob: Job? = null
+    private var votesRequestSeq = 0L
     private var exploreJob: Job? = null
     private var exploreRequestSeq = 0L
+    private var insightsRequestSeq = 0L
+    private var settingsRequestSeq = 0L
 
     init {
         refreshSystemStatus()
@@ -370,11 +378,26 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     private fun resetWorkspace() {
+        questionsJob?.cancel()
+        questionsJob = null
+        questionsRequestSeq += 1
+        chatsJob?.cancel()
+        chatsJob = null
+        chatsRequestSeq += 1
+        votesJob?.cancel()
+        votesJob = null
+        votesRequestSeq += 1
         exploreJob?.cancel()
         exploreJob = null
         exploreRequestSeq += 1
+        insightsRequestSeq += 1
+        settingsRequestSeq += 1
+        exploreRandomLoading = false
         workspaceError = ""
         workspaceLoading = false
+        busy = false
+        answering = false
+        sendingChat = false
         profile = null
         questions = emptyList()
         questionStats = null
@@ -410,6 +433,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         voteError = ""
         voteResultsText = ""
         voteResultsJson = null
+        voteResultsLoading = false
         explore = null
         exploreLoading = false
         exploreLoaded = false
@@ -426,6 +450,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         settingsError = ""
         settingsLoaded = false
         clientKeys = emptyList()
+        keysLoading = false
         totpSecret = ""
         totpUri = ""
         recoveryCodes = emptyList()
@@ -564,14 +589,20 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun loadQuestions(reset: Boolean = true, silent: Boolean = false) {
         val key = app.profiles.active() ?: return
-        if (questionsLoading) return
         if (!reset && !questionsHasMore) return
+        // 加载更多时避免重复翻页；刷新/筛选变化则取消旧请求并以最新条件重新请求。
+        if (!reset && questionsJob?.isActive == true) return
         questionsLoading = true
         if (reset) questionsError = ""
-        apiCall(
-            key,
-            { k -> app.clientApi.listQuestions(k.server, k.token, currentFilter(if (reset) "" else questionsCursor)) },
-            { page ->
+        val requestId = ++questionsRequestSeq
+        val filter = currentFilter(if (reset) "" else questionsCursor)
+        questionsJob?.cancel()
+        questionsJob = scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    app.clientApi.listQuestions(key.server, key.token, filter)
+                }
+                if (!isCurrent(key) || requestId != questionsRequestSeq) return@launch
                 if (reset) {
                     questions = page.items
                 } else {
@@ -583,13 +614,17 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 questionsLoading = false
                 questionsLoaded = true
                 questionsError = ""
-            },
-            { msg ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: KeyInvalidException) {
+                if (isCurrent(key)) handleKeyInvalid(key)
+            } catch (e: Exception) {
+                if (!isCurrent(key) || requestId != questionsRequestSeq) return@launch
                 questionsLoading = false
-                questionsError = msg
-                if (!silent) toast(msg)
-            },
-        )
+                questionsError = e.message ?: "加载提问失败"
+                if (!silent) toast(questionsError)
+            }
+        }
     }
 
     fun refreshQuestions() = loadQuestions(true)
@@ -614,11 +649,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         apiCall(
             key,
             { k -> app.clientApi.getQuestion(k.server, k.token, id) },
-            { d -> question = d; questionLoading = false; questionError = "" },
+            { d ->
+                if (id == questionId) {
+                    question = d
+                    questionLoading = false
+                    questionError = ""
+                }
+            },
             { msg ->
-                questionLoading = false
-                questionError = msg
-                if (showLoading) toast(msg)
+                if (id == questionId) {
+                    questionLoading = false
+                    questionError = msg
+                    if (showLoading) toast(msg)
+                }
             },
         )
     }
@@ -631,12 +674,47 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             }
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: "image.jpg"
         val mime = resolver.getType(uri) ?: "image/jpeg"
-        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw ApiException("无法读取选择的图片")
+        val bytes = readLimitedBytes(uri, 12L * 1024 * 1024)
         if (bytes.isEmpty()) throw ApiException("选择的图片为空")
-        if (bytes.size > 12 * 1024 * 1024) throw ApiException("图片过大（最大 12MB）")
         return UploadImage(name, mime, bytes)
     }
+
+    /** 边读边限制大小，避免选择超大文件时先 readBytes() 占用大量内存。 */
+    private fun readLimitedBytes(uri: Uri, maxBytes: Long): ByteArray {
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw ApiException("无法读取选择的图片")
+        input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) throw ApiException("图片过大（最大 12MB）")
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    /** 读取分享/导入的文本文件（上限 1MB，防止异常大文件拖垮内存）。 */
+    private fun readTextFromUri(uri: Uri, maxChars: Int = 1_000_000): String? = runCatching {
+        val input = context.contentResolver.openInputStream(uri) ?: return@runCatching null
+        input.bufferedReader().use { reader ->
+            val sb = StringBuilder()
+            val buf = CharArray(8192)
+            var total = 0
+            while (true) {
+                val n = reader.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxChars) return@runCatching null
+                sb.append(buf, 0, n)
+            }
+            sb.toString()
+        }
+    }.getOrNull()
 
     /**
      * 提交回答（文本 + 可选单图）。imageUri 来自系统图片选择器，直传 multipart，
@@ -658,8 +736,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             },
             { (msg, detail) ->
                 answering = false
-                question = detail
-                answerSuccessTick += 1
+                if (id == questionId) {
+                    question = detail
+                    answerSuccessTick += 1
+                }
                 toast(msg.ifBlank { "回答已发布" })
                 loadQuestions(true, silent = true)
             },
@@ -667,7 +747,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         )
     }
 
-    fun submitFollowUpAnswer(questionId: Long, followUpId: Long, answer: String) {
+    fun submitFollowUpAnswer(qid: Long, followUpId: Long, answer: String) {
         val key = app.profiles.active() ?: return
         if (answering) return
         if (answer.isBlank()) {
@@ -677,11 +757,13 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         answering = true
         apiCall(
             key,
-            { k -> app.clientApi.answerFollowUp(k.server, k.token, questionId, followUpId, answer) },
+            { k -> app.clientApi.answerFollowUp(k.server, k.token, qid, followUpId, answer) },
             { (msg, detail) ->
                 answering = false
-                question = detail
-                answerSuccessTick += 1
+                if (questionId == qid) {
+                    question = detail
+                    answerSuccessTick += 1
+                }
                 toast(msg.ifBlank { "追问回答已发布" })
                 loadQuestions(true, silent = true)
             },
@@ -690,8 +772,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     private fun afterQuestionAction() {
-        val id = questionId
-        if (id > 0) loadQuestion(id, showLoading = false)
+        if (screen is Screen.QuestionDetail && questionId > 0) {
+            loadQuestion(questionId, showLoading = false)
+        }
         loadQuestions(true, silent = true)
     }
 
@@ -735,7 +818,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { k -> app.clientApi.questionDelete(k.server, k.token, q.id) },
             {
                 toast("提问已删除")
-                goBack()
+                if (screen is Screen.QuestionDetail && questionId == q.id) goBack()
                 loadQuestions(true, silent = true)
             },
         )
@@ -748,6 +831,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             key,
             { k -> app.clientApi.questionNextUnread(k.server, k.token, q.id) },
             { res ->
+                if (screen !is Screen.QuestionDetail || questionId != q.id) return@apiCall
                 if (res.nextUnreadId > 0) openQuestion(res.nextUnreadId) else toast("没有更多未读提问")
             },
         )
@@ -757,14 +841,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun loadChats(reset: Boolean = true, silent: Boolean = false) {
         val key = app.profiles.active() ?: return
-        if (chatsLoading) return
         if (!reset && !chatsHasMore) return
+        if (!reset && chatsJob?.isActive == true) return
         chatsLoading = true
         if (reset) chatsError = ""
-        apiCall(
-            key,
-            { k -> app.clientApi.listChats(k.server, k.token, if (reset) "" else chatsCursor, 30) },
-            { page ->
+        val requestId = ++chatsRequestSeq
+        val cursor = if (reset) "" else chatsCursor
+        chatsJob?.cancel()
+        chatsJob = scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    app.clientApi.listChats(key.server, key.token, cursor, 30)
+                }
+                if (!isCurrent(key) || requestId != chatsRequestSeq) return@launch
                 chats = if (reset) page.items else chats + page.items
                 chatsCursor = page.nextCursor
                 chatsHasMore = page.hasMore
@@ -772,13 +861,17 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 chatsLoading = false
                 chatsLoaded = true
                 chatsError = ""
-            },
-            { msg ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: KeyInvalidException) {
+                if (isCurrent(key)) handleKeyInvalid(key)
+            } catch (e: Exception) {
+                if (!isCurrent(key) || requestId != chatsRequestSeq) return@launch
                 chatsLoading = false
-                chatsError = msg
-                if (!silent) toast(msg)
-            },
-        )
+                chatsError = e.message ?: "加载私聊失败"
+                if (!silent) toast(chatsError)
+            }
+        }
     }
 
     fun openChat(token: String) {
@@ -798,11 +891,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         apiCall(
             key,
             { k -> app.clientApi.getChat(k.server, k.token, token) },
-            { d -> chat = d; chatLoading = false; chatError = "" },
+            { d ->
+                if (token == chatToken) {
+                    chat = d
+                    chatLoading = false
+                    chatError = ""
+                }
+            },
             { msg ->
-                chatLoading = false
-                chatError = msg
-                if (showLoading) toast(msg)
+                if (token == chatToken) {
+                    chatLoading = false
+                    chatError = msg
+                    if (showLoading) toast(msg)
+                }
             },
         )
     }
@@ -824,18 +925,20 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             },
             { res ->
                 sendingChat = false
-                // 发送成功：用返回的消息立即追加，随后后台刷新保持与服务端一致。
-                val current = chat
-                if (current != null && res.message != null) {
-                    chat = current.copy(
-                        messages = current.messages + res.message,
-                        messageCount = res.messageCount,
-                        maxMessages = res.maxMessages,
-                        isClosed = res.isClosed,
-                        canSend = res.canSend,
-                    )
+                // 发送期间若已切到别的会话，不要把旧消息追加到新会话里。
+                if (token == chatToken) {
+                    val current = chat
+                    if (current != null && current.token == token && res.message != null) {
+                        chat = current.copy(
+                            messages = current.messages + res.message,
+                            messageCount = res.messageCount,
+                            maxMessages = res.maxMessages,
+                            isClosed = res.isClosed,
+                            canSend = res.canSend,
+                        )
+                    }
+                    loadChat(token, showLoading = false)
                 }
-                loadChat(token, showLoading = false)
                 loadChats(true, silent = true)
             },
             { msg -> sendingChat = false; toast(msg) },
@@ -850,9 +953,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             key,
             { k -> app.clientApi.toggleChatBlock(k.server, k.token, token) },
             { blocked ->
-                chat = chat?.copy(isBlocked = blocked)
+                if (token == chatToken) {
+                    chat = chat?.copy(isBlocked = blocked)
+                    loadChat(token, showLoading = false)
+                }
                 toast(if (blocked) "已拉黑该会话" else "已取消拉黑")
-                loadChat(token, showLoading = false)
                 loadChats(true, silent = true)
             },
         )
@@ -867,7 +972,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { k -> app.clientApi.deleteChat(k.server, k.token, token) },
             {
                 toast("会话已删除")
-                goBack()
+                if (screen is Screen.ChatDetail && chatToken == token) goBack()
                 loadChats(true, silent = true)
             },
         )
@@ -883,14 +988,20 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun loadVotes(reset: Boolean = true, silent: Boolean = false) {
         val key = app.profiles.active() ?: return
-        if (votesLoading) return
         if (!reset && !votesHasMore) return
+        if (!reset && votesJob?.isActive == true) return
         votesLoading = true
         if (reset) votesError = ""
-        apiCall(
-            key,
-            { k -> app.clientApi.listVotes(k.server, k.token, voteFilter, if (reset) "" else votesCursor, 30) },
-            { page ->
+        val requestId = ++votesRequestSeq
+        val filter = voteFilter
+        val cursor = if (reset) "" else votesCursor
+        votesJob?.cancel()
+        votesJob = scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    app.clientApi.listVotes(key.server, key.token, filter, cursor, 30)
+                }
+                if (!isCurrent(key) || requestId != votesRequestSeq) return@launch
                 votes = if (reset) page.items else votes + page.items
                 votesCursor = page.nextCursor
                 votesHasMore = page.hasMore
@@ -904,13 +1015,17 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     if (found != null) openVote(found.id)
                     else toast("未找到该投票（可能不属于当前站点）")
                 }
-            },
-            { msg ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: KeyInvalidException) {
+                if (isCurrent(key)) handleKeyInvalid(key)
+            } catch (e: Exception) {
+                if (!isCurrent(key) || requestId != votesRequestSeq) return@launch
                 votesLoading = false
-                votesError = msg
-                if (!silent) toast(msg)
-            },
-        )
+                votesError = e.message ?: "加载投票失败"
+                if (!silent) toast(votesError)
+            }
+        }
     }
 
     fun openVote(id: Long) {
@@ -919,6 +1034,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         voteError = ""
         voteResultsText = ""
         voteResultsJson = null
+        voteResultsLoading = false
         navigate(Screen.VoteDetail(id))
         loadVote(id)
     }
@@ -932,11 +1048,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         apiCall(
             key,
             { k -> app.clientApi.getVote(k.server, k.token, id) },
-            { d -> vote = d; voteLoading = false; voteError = "" },
+            { d ->
+                if (id == voteId) {
+                    vote = d
+                    voteLoading = false
+                    voteError = ""
+                }
+            },
             { msg ->
-                voteLoading = false
-                voteError = msg
-                if (showLoading) toast(msg)
+                if (id == voteId) {
+                    voteLoading = false
+                    voteError = msg
+                    if (showLoading) toast(msg)
+                }
             },
         )
     }
@@ -950,11 +1074,13 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             key,
             { k -> app.clientApi.voteResults(k.server, k.token, id) },
             { obj ->
-                voteResultsLoading = false
-                voteResultsText = VoteResultsFormatter.format(obj)
-                voteResultsJson = obj
+                if (id == voteId) {
+                    voteResultsLoading = false
+                    voteResultsText = VoteResultsFormatter.format(obj)
+                    voteResultsJson = obj
+                }
             },
-            { msg -> voteResultsLoading = false; toast(msg) },
+            { msg -> if (id == voteId) voteResultsLoading = false; toast(msg) },
         )
     }
 
@@ -978,7 +1104,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         apiCall(
             key,
             { k -> app.clientApi.publishVote(k.server, k.token, id) },
-            { d -> vote = d; toast("投票已发布"); loadVotes(true, silent = true) },
+            { d ->
+                if (id == voteId) vote = d
+                toast("投票已发布")
+                loadVotes(true, silent = true)
+            },
         )
     }
 
@@ -988,7 +1118,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         apiCall(
             key,
             { k -> app.clientApi.closeVote(k.server, k.token, id) },
-            { d -> vote = d; toast("投票已结束"); loadVotes(true, silent = true) },
+            { d ->
+                if (id == voteId) vote = d
+                toast("投票已结束")
+                loadVotes(true, silent = true)
+            },
         )
     }
 
@@ -1000,7 +1134,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { k -> app.clientApi.deleteVote(k.server, k.token, id) },
             {
                 toast("投票已删除")
-                goBack()
+                if (screen is Screen.VoteDetail && voteId == id) goBack()
                 loadVotes(true, silent = true)
             },
         )
@@ -1034,12 +1168,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 busy = false
                 toast(if (publish) "投票已发布" else "投票已保存")
                 loadVotes(true, silent = true)
-                if (id > 0) {
+                if (screen is Screen.VoteEdit) {
                     goBack()
-                    loadVote(out.vote.id, showLoading = false)
-                } else {
-                    goBack()
-                    openVote(out.vote.id)
+                    if (id > 0) loadVote(out.vote.id, showLoading = false) else openVote(out.vote.id)
                 }
             },
             { msg -> busy = false; toast(msg) },
@@ -1061,7 +1192,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun exploreToPage(page: Int) {
-        if (page < 1 || exploreLoading) return
+        if (page < 1) return
         explorePage = page
         loadExplore()
     }
@@ -1117,13 +1248,13 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 val users = withContext(Dispatchers.IO) { app.clientApi.exploreRandom(key.server) }
                 if (!isCurrent(key)) return@launch
                 explore = explore?.copy(recommendUsers = users)
-                exploreRandomLoading = false
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (!isCurrent(key)) return@launch
-                exploreRandomLoading = false
                 toast(e.message ?: "获取推荐失败")
+            } finally {
+                if (isCurrent(key)) exploreRandomLoading = false
             }
         }
     }
@@ -1137,6 +1268,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun loadInsights(showLoading: Boolean = true) {
         val key = app.profiles.active() ?: return
+        val requestId = ++insightsRequestSeq
         if (showLoading) {
             insightsLoading = true
             insightsError = ""
@@ -1145,12 +1277,14 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             key,
             { k -> app.clientApi.insights(k.server, k.token) },
             { data ->
+                if (requestId != insightsRequestSeq) return@apiCall
                 insights = data
                 insightsLoaded = true
                 insightsLoading = false
                 insightsError = ""
             },
             { msg ->
+                if (requestId != insightsRequestSeq) return@apiCall
                 insightsLoading = false
                 insightsError = msg
                 if (showLoading) toast(msg)
@@ -1162,6 +1296,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun loadSettings(showLoading: Boolean = true) {
         val key = app.profiles.active() ?: return
+        val requestId = ++settingsRequestSeq
         if (showLoading) {
             settingsLoading = true
             settingsError = ""
@@ -1170,12 +1305,14 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             key,
             { k -> app.clientApi.getSettings(k.server, k.token) },
             { data ->
+                if (requestId != settingsRequestSeq) return@apiCall
                 settings = data
                 settingsLoaded = true
                 settingsLoading = false
                 settingsError = ""
             },
             { msg ->
+                if (requestId != settingsRequestSeq) return@apiCall
                 settingsLoading = false
                 settingsError = msg
                 if (showLoading) toast(msg)
@@ -1453,9 +1590,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     fun importKeyFromUri(uri: Uri) {
         scope.launch {
             val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                }.getOrNull()
+                readTextFromUri(uri)
             }
             if (text == null) {
                 toast("无法读取密钥文件")
@@ -1469,9 +1604,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     fun importOrShareFromUri(uri: Uri) {
         scope.launch {
             val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                }.getOrNull()
+                readTextFromUri(uri)
             }
             if (text == null) {
                 toast("无法读取分享的文件")

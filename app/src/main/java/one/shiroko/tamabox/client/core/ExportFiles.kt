@@ -28,7 +28,12 @@ object ExportFiles {
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
                 try {
-                    resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return null
+                    val out = resolver.openOutputStream(uri)
+                    if (out == null) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        return null
+                    }
+                    out.use { it.write(bytes) }
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)

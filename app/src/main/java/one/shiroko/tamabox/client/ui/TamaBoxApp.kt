@@ -448,8 +448,9 @@ private fun decodeQr(base64: String): ImageBitmap? = runCatching {
 
 private fun openScanUrl(context: android.content.Context, url: String) {
     if (url.isEmpty()) return
+    val safe = KeyFiles.allowedExternalUrl(url) ?: return
     try {
-        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(safe)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (_: Exception) {
         Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
     }

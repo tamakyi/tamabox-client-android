@@ -163,10 +163,19 @@ fun QuestionsScreen(c: AppController) {
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (c.workspaceError.isNotEmpty()) {
+                item {
+                    MessageCard(
+                        c.workspaceError,
+                        isError = true,
+                        onRetry = { c.openActiveSite() },
+                    )
+                }
+            }
             if (c.questionsError.isNotEmpty()) {
                 item { MessageCard(c.questionsError, isError = true, onRetry = { c.loadQuestions(true) }) }
             }
-            if (c.questions.isEmpty() && !c.questionsLoading) {
+            if (c.questions.isEmpty() && !c.questionsLoading && c.workspaceError.isEmpty()) {
                 item { EmptyHint("暂无符合条件的提问") }
             }
             items(c.questions, key = { it.id }) { item -> QuestionCard(c, item) }

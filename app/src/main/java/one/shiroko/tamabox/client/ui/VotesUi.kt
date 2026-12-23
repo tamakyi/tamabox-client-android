@@ -543,6 +543,12 @@ fun VoteEditScreen(c: AppController, initialId: Long) {
             LoadingBox("正在加载投票…")
             return@Column
         }
+        if (initialId > 0 && !initialized && c.voteError.isNotEmpty()) {
+            Column(Modifier.padding(16.dp)) {
+                MessageCard(c.voteError, isError = true, onRetry = { c.loadVote(initialId) })
+            }
+            return@Column
+        }
         Column(
             modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
