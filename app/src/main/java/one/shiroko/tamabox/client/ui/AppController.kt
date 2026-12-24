@@ -18,6 +18,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.biometric.BiometricManager
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -89,6 +90,10 @@ sealed interface Screen {
     data class Scan(val server: String) : Screen
     data class ShareAsk(val text: String, val imageUri: Uri?, val imageName: String) : Screen
     data object QrScanner : Screen
+}
+
+enum class QuestionBatchOperation {
+    MARK_READ, MARK_UNREAD, PIN, UNPIN, MAKE_PRIVATE, MAKE_PUBLIC, DELETE,
 }
 
 /** 扫码授权登录页的状态。terminal 为空表示仍可扫码（pending）。 */
@@ -175,6 +180,17 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     var profile by mutableStateOf<ClientProfile?>(null)
         private set
 
+    // 列表滚动状态提升到控制器：进入详情页时 MainScaffold 会离开组合树，局部 rememberLazyListState 会丢失，
+    // 返回后就会跳回顶部。保存在控制器生命周期内可保持原来的访问进度。
+    var questionsListState by mutableStateOf(LazyListState())
+        private set
+    var chatsListState by mutableStateOf(LazyListState())
+        private set
+    var votesListState by mutableStateOf(LazyListState())
+        private set
+    var exploreListState by mutableStateOf(LazyListState())
+        private set
+
     var questions by mutableStateOf<List<QuestionListItem>>(emptyList())
         private set
     var questionStats by mutableStateOf<QuestionStats?>(null)
@@ -199,6 +215,12 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     var questionReported by mutableStateOf(false)
         private set
     var questionSort by mutableStateOf("latest")
+        private set
+    var questionSelectionMode by mutableStateOf(false)
+        private set
+    var selectedQuestionIds by mutableStateOf<Set<Long>>(emptySet())
+        private set
+    var questionBatchBusy by mutableStateOf(false)
         private set
 
     var question by mutableStateOf<QuestionDetail?>(null)
@@ -368,6 +390,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     /** 返回 true 表示已消费返回键。 */
     fun goBack(): Boolean {
+        if (screen == Screen.Main && questionSelectionMode) {
+            exitQuestionSelection()
+            return true
+        }
         if (screen == Screen.Main) {
             if (tab != TAB_QUESTIONS) {
                 tab = TAB_QUESTIONS
@@ -383,6 +409,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun selectTab(index: Int) {
         if (index !in 0..TAB_ME) return
+        if (index != TAB_QUESTIONS && questionSelectionMode) exitQuestionSelection()
         tab = index
         statusMessage = ""
         when (index) {
@@ -446,6 +473,13 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         busy = false
         answering = false
         sendingChat = false
+        questionBatchBusy = false
+        questionSelectionMode = false
+        selectedQuestionIds = emptySet()
+        questionsListState = LazyListState()
+        chatsListState = LazyListState()
+        votesListState = LazyListState()
+        exploreListState = LazyListState()
         profile = null
         questions = emptyList()
         questionStats = null
@@ -639,13 +673,18 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     )
 
     fun updateQuestionQuery(value: String) { questionQuery = value }
-    fun applyQuestionStatus(value: String) { questionStatus = value; loadQuestions(true) }
-    fun applyQuestionType(value: String) { questionType = value; loadQuestions(true) }
-    fun applyQuestionRead(value: String) { questionRead = value; loadQuestions(true) }
-    fun toggleQuestionReported() { questionReported = !questionReported; loadQuestions(true) }
-    fun toggleQuestionSort() { questionSort = if (questionSort == "latest") "oldest" else "latest"; loadQuestions(true) }
+    fun applyQuestionStatus(value: String) { exitQuestionSelection(); questionStatus = value; loadQuestions(true) }
+    fun applyQuestionType(value: String) { exitQuestionSelection(); questionType = value; loadQuestions(true) }
+    fun applyQuestionRead(value: String) { exitQuestionSelection(); questionRead = value; loadQuestions(true) }
+    fun toggleQuestionReported() { exitQuestionSelection(); questionReported = !questionReported; loadQuestions(true) }
+    fun toggleQuestionSort() {
+        exitQuestionSelection()
+        questionSort = if (questionSort == "latest") "oldest" else "latest"
+        loadQuestions(true)
+    }
     /** 筛选面板一次性应用多个条件，只触发一次请求。 */
     fun applyQuestionFilters(type: String, read: String, reported: Boolean, sort: String) {
+        exitQuestionSelection()
         questionType = type
         questionRead = read
         questionReported = reported
@@ -671,6 +710,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 if (!isCurrent(key) || requestId != questionsRequestSeq) return@launch
                 if (reset) {
                     questions = page.items
+                    if (questionSelectionMode) {
+                        val visible = questions.map { it.id }.toSet()
+                        selectedQuestionIds = selectedQuestionIds.intersect(visible)
+                    }
                 } else {
                     questions = questions + page.items
                 }
@@ -695,6 +738,138 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun loadMoreQuestions() = loadQuestions(false)
+
+    // ── 提问批量操作 ────────────────────────────────────────────────
+
+    fun enterQuestionSelection() {
+        if (questionBatchBusy || questions.isEmpty()) return
+        questionSelectionMode = true
+        selectedQuestionIds = emptySet()
+    }
+
+    fun exitQuestionSelection() {
+        if (questionBatchBusy) return
+        questionSelectionMode = false
+        selectedQuestionIds = emptySet()
+    }
+
+    fun toggleQuestionSelection(id: Long) {
+        if (!questionSelectionMode || questionBatchBusy) return
+        selectedQuestionIds = if (id in selectedQuestionIds) selectedQuestionIds - id else selectedQuestionIds + id
+    }
+
+    fun selectAllQuestions() {
+        if (!questionSelectionMode || questionBatchBusy) return
+        selectedQuestionIds = questions.map { it.id }.toSet()
+    }
+
+    fun clearQuestionSelection() {
+        if (questionBatchBusy) return
+        selectedQuestionIds = emptySet()
+    }
+
+    /**
+     * 批量执行提问操作：复用现有单条写接口逐项提交，成功一项就本地 patch 一项，
+     * 全部结束后统一做一次防抖列表校准；失败项保留勾选便于重试。
+     */
+    fun applyQuestionBatch(operation: QuestionBatchOperation) {
+        if (questionBatchBusy) return
+        val key = app.profiles.active() ?: return
+        val byId = questions.associateBy { it.id }
+        val selected = selectedQuestionIds.filter { it in byId }
+        if (selected.isEmpty()) {
+            toast("请先勾选提问")
+            return
+        }
+        val targets = questionBatchTargetIds(operation, questions, selectedQuestionIds)
+        if (targets.isEmpty()) {
+            val message = when (operation) {
+                QuestionBatchOperation.MARK_READ -> "所选提问均已读"
+                QuestionBatchOperation.MARK_UNREAD -> "没有可标为未读的未回答提问"
+                QuestionBatchOperation.PIN -> "所选提问均已置顶"
+                QuestionBatchOperation.UNPIN -> "所选提问均未置顶"
+                QuestionBatchOperation.MAKE_PRIVATE -> "所选提问均已私密"
+                QuestionBatchOperation.MAKE_PUBLIC -> "所选提问均已公开"
+                QuestionBatchOperation.DELETE -> "请先勾选提问"
+            }
+            toast(message)
+            return
+        }
+        questionBatchBusy = true
+        scope.launch {
+            var succeeded = 0
+            val failedIds = mutableListOf<Long>()
+            try {
+                for (id in targets) {
+                    try {
+                        when (operation) {
+                            QuestionBatchOperation.MARK_READ -> {
+                                val res = app.clientApi.questionSetRead(key.server, key.token, id)
+                                applyQuestionFlags(id, isRead = res.isRead ?: true)
+                            }
+                            QuestionBatchOperation.MARK_UNREAD -> {
+                                val res = app.clientApi.questionSetUnread(key.server, key.token, id)
+                                applyQuestionFlags(id, isRead = res.isRead ?: false)
+                            }
+                            QuestionBatchOperation.PIN -> {
+                                val res = app.clientApi.questionTogglePin(key.server, key.token, id)
+                                applyQuestionFlags(id, isPinned = res.isPinned ?: true)
+                            }
+                            QuestionBatchOperation.UNPIN -> {
+                                val res = app.clientApi.questionTogglePin(key.server, key.token, id)
+                                applyQuestionFlags(id, isPinned = res.isPinned ?: false)
+                            }
+                            QuestionBatchOperation.MAKE_PRIVATE -> {
+                                val res = app.clientApi.questionSetPrivate(key.server, key.token, id)
+                                applyQuestionFlags(id, isPrivate = res.isPrivate ?: true)
+                            }
+                            QuestionBatchOperation.MAKE_PUBLIC -> {
+                                val res = app.clientApi.questionSetPublic(key.server, key.token, id)
+                                applyQuestionFlags(id, isPrivate = res.isPrivate ?: false)
+                            }
+                            QuestionBatchOperation.DELETE -> {
+                                app.clientApi.questionDelete(key.server, key.token, id)
+                                removeQuestionLocally(id)
+                            }
+                        }
+                        succeeded++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: KeyInvalidException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failedIds.add(id)
+                    }
+                }
+            } catch (e: KeyInvalidException) {
+                questionBatchBusy = false
+                if (isCurrent(key)) handleKeyInvalid(key)
+                return@launch
+            } catch (e: CancellationException) {
+                questionBatchBusy = false
+                throw e
+            }
+            if (!isCurrent(key)) {
+                questionBatchBusy = false
+                return@launch
+            }
+            questionBatchBusy = false
+            if (failedIds.isEmpty()) {
+                questionSelectionMode = false
+                selectedQuestionIds = emptySet()
+            } else {
+                selectedQuestionIds = failedIds.toSet()
+            }
+            val skipped = selected.size - targets.size
+            val msg = buildString {
+                append("已完成 $succeeded 项")
+                if (failedIds.isNotEmpty()) append("，失败 ${failedIds.size} 项")
+                if (skipped > 0) append("，${skipped} 项已是目标状态或不适用")
+            }
+            toast(msg)
+            if (succeeded > 0) scheduleQuestionListRefresh()
+        }
+    }
 
     // ── 提问详情与操作 ──────────────────────────────────────────────
 

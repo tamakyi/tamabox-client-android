@@ -92,7 +92,8 @@ fun TamaBoxApp(controller: AppController) {
         is Screen.Scan -> true
         is Screen.ShareAsk -> true
         is Screen.QrScanner -> true
-        is Screen.Main -> controller.tab != TAB_QUESTIONS
+        // 提问列表处于多选模式时，返回键应先退出多选而不是直接退出 App。
+        is Screen.Main -> controller.tab != TAB_QUESTIONS || controller.questionSelectionMode
         else -> true
     }
     BackHandler(enabled = canGoBack && !controller.locked) {

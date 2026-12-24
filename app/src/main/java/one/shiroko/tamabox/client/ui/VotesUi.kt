@@ -163,6 +163,7 @@ fun VotesScreen(c: AppController) {
             modifier = Modifier.fillMaxSize(),
         ) {
         LazyColumn(
+            state = c.votesListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

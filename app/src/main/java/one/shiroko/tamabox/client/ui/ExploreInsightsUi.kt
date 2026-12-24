@@ -79,6 +79,7 @@ fun ExploreScreen(c: AppController) {
             modifier = Modifier.fillMaxSize(),
         ) {
         LazyColumn(
+            state = c.exploreListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -113,7 +114,9 @@ fun ExploreScreen(c: AppController) {
                         }),
                         modifier = Modifier.weight(1f),
                     )
-                    Button(onClick = { focus.clearFocus(); c.searchExplore(query) }, enabled = !c.exploreLoading) { Text("搜索") }
+                    // 搜索始终可点：loadExplore() 会取消旧请求并立即发起新搜索，
+                    // 不再因为热门标签刚触发的加载尚未结束而让搜索按钮看起来“没反应”。
+                    Button(onClick = { focus.clearFocus(); c.searchExplore(query) }) { Text("搜索") }
                 }
             }
             item {
@@ -144,7 +147,15 @@ fun ExploreScreen(c: AppController) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         SectionTitle("热门标签")
                         ChipScroll {
-                            data.hotTags.forEach { tag -> Pill(tag) { c.exploreSearchTag(tag) } }
+                            data.hotTags.forEach { tag ->
+                                Pill(tag) {
+                                    // 先同步输入框内容，再发起标签搜索；避免请求返回前输入框仍是旧值，
+                                    // 随即点击搜索又把刚选中的标签条件清掉。
+                                    query = tag
+                                    focus.clearFocus()
+                                    c.exploreSearchTag(tag)
+                                }
+                            }
                         }
                     }
                 }

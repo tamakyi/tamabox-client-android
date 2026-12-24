@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -72,26 +72,39 @@ fun QuestionsScreen(c: AppController) {
     val hasExtraFilters = c.questionType.isNotBlank() || c.questionRead.isNotBlank() ||
         c.questionReported || c.questionSort != "latest"
     val focus = LocalFocusManager.current
-    val listState = rememberLazyListState()
+    val listState = c.questionsListState
+    val selectionMode = c.questionSelectionMode
 
     Column(Modifier.fillMaxSize()) {
         val total = c.questionStats?.total
         val unread = c.questionStats?.unread
         val statusFiltered = c.questionStatus.isNotBlank()
         AppTopBar(
-            "提问箱",
-            subtitle = when {
+            if (selectionMode) "已选 ${c.selectedQuestionIds.size} 项" else "提问箱",
+            subtitle = if (selectionMode) {
+                "勾选提问后可批量处理"
+            } else when {
                 total == null -> null
                 hasExtraFilters || statusFiltered || c.questionQuery.isNotBlank() ->
                     "筛选中 · 当前 ${c.questions.size}${if (c.questionsHasMore) "+" else ""} 条 · 全部 $total 条"
                 else -> "共 $total 条 · 未读 ${unread ?: 0}"
             },
         ) {
-            IconButton(onClick = { c.loadQuestions(true) }, enabled = !c.questionsLoading) {
-                if (c.questionsLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(AppIcons.Refresh, contentDescription = "刷新", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (selectionMode) {
+                TextButton(onClick = { c.exitQuestionSelection() }, enabled = !c.questionBatchBusy) {
+                    Text(if (c.questionBatchBusy) "处理中…" else "取消")
+                }
+            } else {
+                TextButton(
+                    onClick = { c.enterQuestionSelection() },
+                    enabled = c.questions.isNotEmpty() && !c.questionsLoading,
+                ) { Text("多选") }
+                IconButton(onClick = { c.loadQuestions(true) }, enabled = !c.questionsLoading) {
+                    if (c.questionsLoading) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(AppIcons.Refresh, contentDescription = "刷新", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
@@ -170,6 +183,9 @@ fun QuestionsScreen(c: AppController) {
                 }
             }
         }
+        if (selectionMode) {
+            QuestionBatchBar(c, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+        }
         PullToRefreshBox(
             isRefreshing = c.questionsLoading,
             onRefresh = { c.loadQuestions(true) },
@@ -226,6 +242,68 @@ fun QuestionsScreen(c: AppController) {
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun QuestionBatchBar(c: AppController, modifier: Modifier = Modifier) {
+    var confirmDelete by remember { mutableStateOf(false) }
+    val allSelected = c.questions.isNotEmpty() && c.questions.all { it.id in c.selectedQuestionIds }
+    androidx.compose.material3.Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "已选 ${c.selectedQuestionIds.size} / ${c.questions.size} 条",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                if (c.questionBatchBusy) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.size(6.dp))
+                    Text("正在处理…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    TextButton(onClick = { if (allSelected) c.clearQuestionSelection() else c.selectAllQuestions() }) {
+                        Text(if (allSelected) "取消全选" else "全选")
+                    }
+                }
+            }
+            if (!c.questionBatchBusy) {
+                ChipScroll {
+                    Pill("标为已读") { c.applyQuestionBatch(QuestionBatchOperation.MARK_READ) }
+                    Pill("标为未读") { c.applyQuestionBatch(QuestionBatchOperation.MARK_UNREAD) }
+                    Pill("置顶") { c.applyQuestionBatch(QuestionBatchOperation.PIN) }
+                    Pill("取消置顶") { c.applyQuestionBatch(QuestionBatchOperation.UNPIN) }
+                    Pill("设为私密") { c.applyQuestionBatch(QuestionBatchOperation.MAKE_PRIVATE) }
+                    Pill("设为公开") { c.applyQuestionBatch(QuestionBatchOperation.MAKE_PUBLIC) }
+                    Pill("删除") { confirmDelete = true }
+                }
+            }
+        }
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("批量删除提问") },
+            text = { Text("确定删除选中的 ${c.selectedQuestionIds.size} 条提问及其回答与追问吗？此操作不可撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    c.applyQuestionBatch(QuestionBatchOperation.DELETE)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
+        )
     }
 }
 
@@ -323,18 +401,30 @@ private fun QuestionFilterSheet(
 
 @Composable
 private fun QuestionCard(c: AppController, item: QuestionListItem) {
+    val selectionMode = c.questionSelectionMode
+    val selected = item.id in c.selectedQuestionIds
     TCard(
-        onClick = { c.openQuestion(item.id) },
+        onClick = {
+            if (selectionMode) c.toggleQuestionSelection(item.id) else c.openQuestion(item.id)
+        },
         contentPadding = PaddingValues(14.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(
-                modifier = Modifier
-                    .padding(top = 7.dp)
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (!item.isRead) MaterialTheme.colorScheme.primary else Color.Transparent),
-            )
+            if (selectionMode) {
+                Checkbox(
+                    checked = selected,
+                    onCheckedChange = null,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 7.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (!item.isRead) MaterialTheme.colorScheme.primary else Color.Transparent),
+                )
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     item.content,
