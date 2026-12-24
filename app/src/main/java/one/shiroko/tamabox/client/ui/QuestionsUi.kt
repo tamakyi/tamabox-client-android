@@ -132,7 +132,7 @@ fun QuestionsScreen(c: AppController) {
                         {
                             IconButton(onClick = {
                                 c.updateQuestionQuery("")
-                                if (c.questionsLoaded) c.loadQuestions(true)
+                                if (c.questionsLoaded) c.searchQuestionsFromTop()
                             }) {
                                 Icon(AppIcons.Close, contentDescription = "清空搜索", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                             }
@@ -144,7 +144,7 @@ fun QuestionsScreen(c: AppController) {
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
                         focus.clearFocus()
-                        c.loadQuestions(true)
+                        c.searchQuestionsFromTop()
                     }),
                     modifier = Modifier.weight(1f),
                 )

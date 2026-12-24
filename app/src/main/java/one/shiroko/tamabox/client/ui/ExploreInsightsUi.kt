@@ -142,7 +142,8 @@ fun ExploreScreen(c: AppController) {
                 item { EmptyHint("暂无探索数据") }
                 return@LazyColumn
             }
-            if (data.hotTags.isNotEmpty()) {
+            val searching = c.exploreQuery.isNotBlank()
+            if (!searching && data.hotTags.isNotEmpty()) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         SectionTitle("热门标签")
@@ -160,7 +161,7 @@ fun ExploreScreen(c: AppController) {
                     }
                 }
             }
-            if (data.recommendUsers.isNotEmpty()) {
+            if (!searching && data.recommendUsers.isNotEmpty()) {
                 item {
                     SectionTitle("推荐箱主") {
                         TextButton(onClick = { c.exploreRandom() }, enabled = !c.exploreRandomLoading) {
@@ -175,10 +176,15 @@ fun ExploreScreen(c: AppController) {
                 }
             }
             item {
-                SectionTitle("箱主 · ${data.total}")
+                SectionTitle(if (searching) "搜索结果 · 共 ${data.total} 位箱主" else "箱主 · ${data.total}")
             }
             if (data.users.isEmpty()) {
-                item { EmptyHint("没有找到匹配的箱主") }
+                item {
+                    EmptyHint(
+                        if (searching) "没有找到匹配的箱主，试试完整标签、箱主名称或清除搜索"
+                        else "没有找到匹配的箱主",
+                    )
+                }
             }
             items(data.users, key = { "user-${it.id}" }) { user ->
                 ExploreUserCard(c, server, user)
@@ -194,11 +200,11 @@ fun ExploreScreen(c: AppController) {
                     TextButton(onClick = { c.exploreToPage(data.page + 1) }, enabled = data.hasNext && !c.exploreLoading) { Text("下一页") }
                 }
             }
-            if (data.hotVotes.isNotEmpty()) {
+            if (!searching && data.hotVotes.isNotEmpty()) {
                 item { SectionTitle("热门投票") }
                 items(data.hotVotes, key = { "hot-vote-${it.id}" }) { vote -> ExploreVoteCard(c, server, vote) }
             }
-            if (data.allVotes.isNotEmpty()) {
+            if (!searching && data.allVotes.isNotEmpty()) {
                 item { SectionTitle("全部公开投票") }
                 items(data.allVotes, key = { "all-vote-${it.id}" }) { vote -> ExploreVoteCard(c, server, vote) }
             }

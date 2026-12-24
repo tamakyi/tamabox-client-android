@@ -18,6 +18,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.biometric.BiometricManager
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +45,7 @@ import one.shiroko.tamabox.client.core.ClientSettings
 import one.shiroko.tamabox.client.core.ConversationDetail
 import one.shiroko.tamabox.client.core.ConversationListItem
 import one.shiroko.tamabox.client.core.ExploreData
+import one.shiroko.tamabox.client.core.ExploreUser
 import one.shiroko.tamabox.client.core.ExportFiles
 import one.shiroko.tamabox.client.core.Insights
 import one.shiroko.tamabox.client.core.KeyFile
@@ -189,6 +191,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     var votesListState by mutableStateOf(LazyListState())
         private set
     var exploreListState by mutableStateOf(LazyListState())
+        private set
+    /** 「我的」聚合页滚动位置；进入站点管理（独立 Screen）再返回时也要保留。 */
+    var meScrollState by mutableStateOf(ScrollState(0))
         private set
 
     var questions by mutableStateOf<List<QuestionListItem>>(emptyList())
@@ -367,6 +372,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     private var exploreAggregates: ExploreData? = null
     private var exploreAggregatesAt = 0L
     private var exploreAggregatesServer = ""
+    private var exploreAllUsers: List<ExploreUser> = emptyList()
+    private var exploreKnownTags: List<String> = emptyList()
     @Volatile
     private var appInForeground = true
 
@@ -480,6 +487,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         chatsListState = LazyListState()
         votesListState = LazyListState()
         exploreListState = LazyListState()
+        meScrollState = ScrollState(0)
         profile = null
         questions = emptyList()
         questionStats = null
@@ -527,6 +535,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         exploreAggregates = null
         exploreAggregatesAt = 0L
         exploreAggregatesServer = ""
+        exploreAllUsers = emptyList()
+        exploreKnownTags = emptyList()
         exploreQuery = ""
         exploreSort = "latest"
         insights = null
@@ -673,13 +683,33 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     )
 
     fun updateQuestionQuery(value: String) { questionQuery = value }
-    fun applyQuestionStatus(value: String) { exitQuestionSelection(); questionStatus = value; loadQuestions(true) }
-    fun applyQuestionType(value: String) { exitQuestionSelection(); questionType = value; loadQuestions(true) }
-    fun applyQuestionRead(value: String) { exitQuestionSelection(); questionRead = value; loadQuestions(true) }
-    fun toggleQuestionReported() { exitQuestionSelection(); questionReported = !questionReported; loadQuestions(true) }
+
+    /** 筛选/搜索条件变化时回到列表顶部（下拉刷新、静默校准不重置用户浏览位置）。 */
+    private fun resetQuestionsScrollToTop() {
+        scope.launch { questionsListState.scrollToItem(0) }
+    }
+
+    fun searchQuestionsFromTop() {
+        resetQuestionsScrollToTop()
+        loadQuestions(true)
+    }
+
+    fun applyQuestionStatus(value: String) {
+        exitQuestionSelection(); questionStatus = value; resetQuestionsScrollToTop(); loadQuestions(true)
+    }
+    fun applyQuestionType(value: String) {
+        exitQuestionSelection(); questionType = value; resetQuestionsScrollToTop(); loadQuestions(true)
+    }
+    fun applyQuestionRead(value: String) {
+        exitQuestionSelection(); questionRead = value; resetQuestionsScrollToTop(); loadQuestions(true)
+    }
+    fun toggleQuestionReported() {
+        exitQuestionSelection(); questionReported = !questionReported; resetQuestionsScrollToTop(); loadQuestions(true)
+    }
     fun toggleQuestionSort() {
         exitQuestionSelection()
         questionSort = if (questionSort == "latest") "oldest" else "latest"
+        resetQuestionsScrollToTop()
         loadQuestions(true)
     }
     /** 筛选面板一次性应用多个条件，只触发一次请求。 */
@@ -689,6 +719,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         questionRead = read
         questionReported = reported
         questionSort = sort
+        resetQuestionsScrollToTop()
         loadQuestions(true)
     }
 
@@ -1688,8 +1719,21 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     // ── 探索（公开接口，不需要设备密钥） ──────────────────────────
 
+    /**
+     * 探索接口生产端按完整标签精确匹配。用户输入大小写或部分标签时，优先映射到
+     * 已加载过的标准标签（热门标签/已展示箱主标签）；仍无结果时 loadExplore 会再用
+     * 缓存箱主做名称/域名/标签的本地模糊兜底，避免“输入了却完全没结果”。
+     */
+    private fun canonicalExploreTag(raw: String): String? {
+        val q = raw.trim()
+        if (q.isEmpty()) return null
+        exploreKnownTags.firstOrNull { it == q }?.let { return it }
+        exploreKnownTags.firstOrNull { it.equals(q, ignoreCase = true) }?.let { return it }
+        return exploreKnownTags.firstOrNull { it.contains(q, ignoreCase = true) || q.contains(it, ignoreCase = true) }
+    }
+
     fun searchExplore(query: String) {
-        exploreQuery = query.trim()
+        exploreQuery = canonicalExploreTag(query) ?: query.trim()
         explorePage = 1
         loadExplore()
     }
@@ -1737,7 +1781,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     app.clientApi.explore(server, query, sort, page, include)
                 }
                 if (!isCurrent(key) || requestId != exploreRequestSeq) return@launch
-                val viewData = if (needAggregates) {
+                var viewData = if (needAggregates) {
                     exploreAggregates = data.copy(users = emptyList())
                     exploreAggregatesAt = System.currentTimeMillis()
                     exploreAggregatesServer = server
@@ -1751,10 +1795,43 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                         allVotes = agg?.allVotes.orEmpty(),
                     )
                 }
+                // 记住见过的完整标签与箱主，供后续部分标签/大小写/名称搜索兜底。
+                val known = LinkedHashSet<String>()
+                known.addAll(exploreKnownTags)
+                known.addAll(viewData.hotTags)
+                viewData.users.forEach { known.addAll(it.tagList) }
+                viewData.recommendUsers.forEach { known.addAll(it.tagList) }
+                exploreKnownTags = known.toList()
+                val seenUsers = LinkedHashMap<Long, ExploreUser>()
+                exploreAllUsers.forEach { seenUsers[it.id] = it }
+                data.users.forEach { seenUsers[it.id] = it }
+                exploreAllUsers = seenUsers.values.toList()
+
+                if (query.isNotBlank() && page == 1 && viewData.users.isEmpty() && exploreAllUsers.isNotEmpty()) {
+                    val q = query.trim()
+                    val localMatches = exploreAllUsers.filter { u ->
+                        u.name.contains(q, ignoreCase = true) ||
+                            u.domain.contains(q, ignoreCase = true) ||
+                            u.tagList.any { it.contains(q, ignoreCase = true) } ||
+                            u.intro.contains(q, ignoreCase = true)
+                    }
+                    if (localMatches.isNotEmpty()) {
+                        val totalMatches = localMatches.size.toLong()
+                        val pageSize = viewData.pageSize.coerceAtLeast(1)
+                        viewData = viewData.copy(
+                            users = localMatches,
+                            total = totalMatches,
+                            totalPages = ((totalMatches + pageSize - 1) / pageSize).toInt().coerceAtLeast(1),
+                            page = 1,
+                            hasPrev = false,
+                            hasNext = false,
+                        )
+                    }
+                }
                 explore = viewData
-                explorePage = data.page
-                exploreSort = data.sort.ifBlank { sort }
-                exploreQuery = data.keyword
+                explorePage = viewData.page
+                exploreSort = viewData.sort.ifBlank { sort }
+                exploreQuery = viewData.keyword
                 exploreLoaded = true
                 exploreLoadedAt = System.currentTimeMillis()
                 exploreLoading = false
