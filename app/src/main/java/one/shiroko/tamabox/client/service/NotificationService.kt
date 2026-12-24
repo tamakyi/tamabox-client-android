@@ -31,6 +31,9 @@ class NotificationService : Service(), PollerListener {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
+        Prefs.setNotificationServiceRunning(this, true)
+        NotificationFallback.cancel(this)
         Notifications.createChannels(this)
         foreground()
         startPoller()
@@ -85,26 +88,43 @@ class NotificationService : Service(), PollerListener {
     }
 
     override fun onDestroy() {
+        running = false
+        Prefs.setNotificationServiceRunning(this, false)
         poller?.stop()
         poller = null
         scope.cancel()
+        val app = application as TamaBoxApplication
+        if (Prefs.backgroundListenerEnabled(this) && app.profiles.active() != null) {
+            // 服务被系统回收后恢复 15 分钟兜底；服务存活期间由 start() 取消周期任务。
+            NotificationFallback.schedule(this)
+        }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        @Volatile
+        var running: Boolean = false
+            private set
+
         fun start(context: Context) {
             val app = context.applicationContext as TamaBoxApplication
             if (!Prefs.backgroundListenerEnabled(context) || app.profiles.active() == null) {
                 NotificationFallback.cancel(context)
                 return
             }
-            runCatching {
+            val started = runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, NotificationService::class.java))
+            }.isSuccess
+            if (started) {
+                // 前台服务存活期间不叠加 15 分钟 Worker；服务 onDestroy 时再恢复兜底。
+                Prefs.setNotificationServiceRunning(context, true)
+                NotificationFallback.cancel(context)
+            } else {
+                // 系统禁止此时启动前台服务时，保留周期兜底。
+                NotificationFallback.schedule(context)
             }
-            // 前台服务之外的兜底：系统回收服务/冻结进程时，每 15 分钟仍能发现新提问。
-            NotificationFallback.schedule(context)
         }
 
         /** 站点切换后刷新：服务已在运行时走 onStartCommand 重启通知器。 */

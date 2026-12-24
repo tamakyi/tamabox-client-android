@@ -63,35 +63,25 @@ data class NotificationSummary(
 class ApiClient(
     val userAgent: String,
     val clientVersion: String,
+    sharedHttp: OkHttpClient? = null,
 ) {
-    private val http: OkHttpClient = OkHttpClient.Builder()
+    private val http: OkHttpClient = (sharedHttp ?: OkHttpClient.Builder().build()).newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
     /** SSE 长连接专用：不能把 readTimeout 设太短，服务端每 25s 发心跳，75s 容忍两次丢包。 */
     private val sseHttp: OkHttpClient = http.newBuilder()
         .readTimeout(75, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
         .build()
 
     private fun url(server: String, path: String): String = server.trimEnd('/') + path
 
     private fun builder(target: String): Request.Builder =
         Request.Builder().url(target).header("User-Agent", userAgent)
-
-    /** 探测站点可达性：GET /healthz，5 秒超时。 */
-    fun probe(server: String): String? {
-        val probeClient = http.newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
-        val req = builder(url(server, "/healthz")).get().build()
-        return try {
-            probeClient.newCall(req).execute().use { resp ->
-                if (resp.code in 200..399) null else "站点返回 HTTP ${resp.code}"
-            }
-        } catch (e: IOException) {
-            "网络不可用或站点无法访问"
-        }
-    }
 
     /** 扫码授权登录：申请一次性授权码、确认页地址与二维码 PNG（base64）。 */
     fun startScan(server: String, device: String): ScanStartResult {
@@ -161,7 +151,11 @@ class ApiClient(
         val form = FormBody.Builder().add("token", token).apply {
             if (after != null) add("after", after.toString())
         }.build()
-        val req = builder(url(server, "/api/v1/client/notifications")).post(form).build()
+        val req = builder(url(server, "/api/v1/client/notifications"))
+            // 当前服务端仍从表单读取 token；同时携带 Bearer 头，兼容未来只认头的版本。
+            .header("Authorization", "Bearer ${token.trim()}")
+            .post(form)
+            .build()
         try {
             http.newCall(req).execute().use { resp ->
                 if (resp.code == 401) throw KeyInvalidException("客户端密钥无效或已过期")
@@ -279,22 +273,41 @@ class ApiClient(
      * 与桌面端 fetchVersionStatus 的合并规则一致。
      */
     fun fetchVersionStatus(server: String): VersionStatus {
-        var gh: VersionInfo? = null
-        var srv: VersionInfo? = null
-        var ghErr: Throwable? = null
-        var srvErr: Throwable? = null
-        try {
-            gh = fetchGitHubLatestVersion()
-        } catch (e: Exception) {
-            ghErr = e
-        }
-        if (server.isNotEmpty()) {
+        // GitHub 与站点版本接口互不依赖，并行请求把最坏等待从两者之和降为较长者。
+        val ghError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val srvError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val ghFuture = java.util.concurrent.CompletableFuture.supplyAsync<VersionInfo?> {
             try {
-                srv = fetchServerVersion(server)
+                fetchGitHubLatestVersion()
             } catch (e: Exception) {
-                srvErr = e
+                ghError.set(e)
+                null
             }
         }
+        val srvFuture = if (server.isNotEmpty()) {
+            java.util.concurrent.CompletableFuture.supplyAsync<VersionInfo?> {
+                try {
+                    fetchServerVersion(server)
+                } catch (e: Exception) {
+                    srvError.set(e)
+                    null
+                }
+            }
+        } else null
+        val gh = try {
+            ghFuture.get(25, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            ghError.compareAndSet(null, e)
+            null
+        }
+        val srv = try {
+            srvFuture?.get(25, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            srvError.compareAndSet(null, e)
+            null
+        }
+        val ghErr = ghError.get()
+        val srvErr = srvError.get()
         if (gh == null && srv == null) {
             if (server.isEmpty()) throw ApiException("GitHub 不可达")
             if (ghErr != null && srvErr != null) throw ApiException("GitHub 与站点均无法访问")

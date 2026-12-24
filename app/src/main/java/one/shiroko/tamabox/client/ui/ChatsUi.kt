@@ -35,6 +35,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,6 +75,11 @@ fun ChatsScreen(c: AppController) {
             LoadingBox("正在加载站点数据…")
             return@Column
         }
+        PullToRefreshBox(
+            isRefreshing = c.chatsLoading,
+            onRefresh = { c.loadChats(true) },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -89,9 +95,11 @@ fun ChatsScreen(c: AppController) {
             item {
                 if (c.chatsLoading) LoadingBox("正在加载私聊…")
                 else if (c.chatsHasMore) {
+                    LaunchedEffect(c.chats.size, c.chatsHasMore) { c.loadChats(false) }
                     TextButton(onClick = { c.loadChats(false) }, modifier = Modifier.fillMaxWidth()) { Text("加载更多") }
                 }
             }
+        }
         }
     }
 }
@@ -159,15 +167,27 @@ fun ChatDetailScreen(c: AppController) {
     var imageUri by remember(token) { mutableStateOf<Uri?>(null) }
     var pendingSend by remember { mutableStateOf(false) }
     var beforeCount by remember { mutableStateOf(0) }
+    var lastAutoScrolledToken by remember { mutableStateOf("") }
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> imageUri = uri }
     val chat = c.chat
+    DraftAutosave(draftKey, text)
 
     LaunchedEffect(token) {
         if (c.chat?.token != token && !c.chatLoading) c.loadChat(token)
     }
-    LaunchedEffect(chat?.messages?.size) {
-        val size = chat?.messages?.size ?: 0
-        if (size > 0) listState.animateScrollToItem(size - 1)
+    LaunchedEffect(chat?.token, chat?.messages?.size, pendingSend) {
+        val current = chat ?: return@LaunchedEffect
+        if (current.token != token || current.messages.isEmpty()) return@LaunchedEffect
+        val itemCount = current.messages.size + if (current.hasMore) 1 else 0
+        val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+        val atBottom = lastVisibleIndex == null || lastVisibleIndex >= itemCount - 3
+        val firstForConversation = lastAutoScrolledToken != current.token
+        // 只有首次进入会话、用户本来就在底部、或自己刚发消息时才滚到底；
+        // 刷新/从服务端加载更早消息不再把正在上翻的用户强行拉回底部。
+        if (firstForConversation || atBottom || pendingSend) {
+            listState.animateScrollToItem((itemCount - 1).coerceAtLeast(0))
+            lastAutoScrolledToken = current.token
+        }
     }
     LaunchedEffect(c.sendingChat) {
         if (pendingSend && !c.sendingChat) {
@@ -237,6 +257,23 @@ fun ChatDetailScreen(c: AppController) {
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (chat.hasMore) {
+                item(key = "load-older-$token") {
+                    TextButton(
+                        onClick = { c.loadChatOlder() },
+                        enabled = !c.chatLoadingOlder,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (c.chatLoadingOlder) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(8.dp))
+                            Text("正在加载更早的消息…")
+                        } else {
+                            Text("加载更早的消息（已显示 ${chat.messages.size} / ${chat.messageCount} 条）")
+                        }
+                    }
+                }
+            }
             items(chat.messages, key = { it.id }) { msg -> ChatBubble(server, msg) }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
@@ -275,7 +312,6 @@ fun ChatDetailScreen(c: AppController) {
                         onValueChange = {
                             if (limit <= 0 || it.length <= limit) {
                                 text = it
-                                Prefs.setDraft(context, draftKey, it)
                             }
                         },
                         placeholder = { Text("发消息…", style = MaterialTheme.typography.bodyMedium) },
@@ -357,8 +393,13 @@ private fun ChatBubble(server: String, msg: ChatMessage) {
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            msg.images.forEach { img ->
-                                NetworkImage(resolveUrl(server, img), "私聊图片", Modifier.size(150.dp))
+                            val gallery = msg.images.map { resolveUrl(server, it) }
+                            msg.images.forEachIndexed { index, img ->
+                                val resolved = resolveUrl(server, img)
+                                NetworkImage(
+                                    resolved, "私聊图片", Modifier.size(150.dp),
+                                    targetDp = 150, gallery = gallery, galleryIndex = index,
+                                )
                             }
                         }
                     }

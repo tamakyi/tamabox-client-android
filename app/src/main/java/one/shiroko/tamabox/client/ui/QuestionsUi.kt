@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -41,6 +42,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -163,11 +165,16 @@ fun QuestionsScreen(c: AppController) {
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .clickable { c.applyQuestionFilters("", "", false, "latest") }
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
                     )
                 }
             }
         }
+        PullToRefreshBox(
+            isRefreshing = c.questionsLoading,
+            onRefresh = { c.loadQuestions(true) },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -187,16 +194,23 @@ fun QuestionsScreen(c: AppController) {
                 item { MessageCard(c.questionsError, isError = true, onRetry = { c.loadQuestions(true) }) }
             }
             if (c.questions.isEmpty() && !c.questionsLoading && c.workspaceError.isEmpty()) {
-                item { EmptyHint("暂无符合条件的提问") }
+                val filtering = c.questionQuery.isNotBlank() || c.questionStatus.isNotBlank() || hasExtraFilters
+                item {
+                    EmptyHint(
+                        if (filtering) "没有符合当前搜索或筛选条件的提问" else "还没有收到提问",
+                    )
+                }
             }
             items(c.questions, key = { it.id }) { item -> QuestionCard(c, item) }
             item {
                 if (c.questionsLoading && c.questions.isNotEmpty()) {
                     LoadingBox("正在加载提问…")
                 } else if (c.questionsHasMore && !c.questionsLoading) {
+                    LaunchedEffect(c.questions.size, c.questionsHasMore) { c.loadMoreQuestions() }
                     TextButton(onClick = { c.loadMoreQuestions() }, modifier = Modifier.fillMaxWidth()) { Text("加载更多") }
                 }
             }
+        }
         }
     }
 
@@ -360,6 +374,7 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
     var answerImage by remember(id) { mutableStateOf<Uri?>(null) }
     var pendingMainSubmit by remember(id) { mutableStateOf(false) }
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> answerImage = uri }
+    DraftAutosave(draftKey, answerText)
 
     LaunchedEffect(id) {
         if (c.question?.id != id && !c.questionLoading) c.loadQuestion(id)
@@ -378,7 +393,12 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
         val menu = remember(q, id) {
             val list = mutableListOf<Pair<String, () -> Unit>>()
             if (q != null) {
-                list += (if (q.isRead) "标为未读" else "标为已读") to { c.toggleQuestionRead() }
+                // 服务端不允许把已回答的问题标为未读，已回答时只在确实未读时提供“标为已读”。
+                if (!q.isAnswered) {
+                    list += (if (q.isRead) "标为未读" else "标为已读") to { c.toggleQuestionRead() }
+                } else if (!q.isRead) {
+                    list += "标为已读" to { c.toggleQuestionRead() }
+                }
                 list += (if (q.isPinned) "取消置顶" else "置顶") to { c.toggleQuestionPin() }
                 list += (if (q.isPrivate) "设为公开" else "设为私密") to { c.toggleQuestionPrivate() }
                 list += "下一个未读" to { c.openNextUnread() }
@@ -434,10 +454,12 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        q.askImages.forEach { img ->
+                        val gallery = q.askImages.map { resolveUrl(server, it) }
+                        q.askImages.forEachIndexed { index, img ->
                             NetworkImage(
                                 resolveUrl(server, img), "提问图片", Modifier.size(180.dp),
                                 contentScale = ContentScale.Fit,
+                                targetDp = 180, gallery = gallery, galleryIndex = index,
                             )
                         }
                     }
@@ -460,10 +482,12 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            q.answerImages.forEach { img ->
+                            val gallery = q.answerImages.map { resolveUrl(server, it) }
+                            q.answerImages.forEachIndexed { index, img ->
                                 NetworkImage(
                                     resolveUrl(server, img), "回答图片", Modifier.size(180.dp),
                                     contentScale = ContentScale.Fit,
+                                    targetDp = 180, gallery = gallery, galleryIndex = index,
                                 )
                             }
                         }
@@ -479,7 +503,7 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                             answerImage = null
                             editing = true
                         },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) { Text("写回答") }
                 }
             }
@@ -491,7 +515,6 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                         value = answerText,
                         onValueChange = {
                             answerText = it
-                            Prefs.setDraft(context, draftKey, it)
                         },
                         placeholder = { Text("输入回答内容，支持 Markdown…", style = MaterialTheme.typography.bodyMedium) },
                         modifier = Modifier.fillMaxWidth(),
@@ -562,6 +585,7 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                         var fuOpen by rememberSaveable(q.id, f.id) { mutableStateOf(false) }
                         var fuAnswer by rememberSaveable(q.id, f.id) { mutableStateOf(Prefs.draft(context, fuDraftKey)) }
                         var pendingFollowUp by remember(q.id, f.id) { mutableStateOf(false) }
+                        DraftAutosave(fuDraftKey, fuAnswer)
                         LaunchedEffect(c.answerSuccessTick) {
                             if (c.answerSuccessTick > 0 && pendingFollowUp) {
                                 pendingFollowUp = false
@@ -584,14 +608,13 @@ fun QuestionDetailScreen(c: AppController, id: Long) {
                             } else if (!fuOpen) {
                                 OutlinedButton(
                                     onClick = { fuOpen = true },
-                                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 ) { Text("回答追问") }
                             } else {
                                 OutlinedTextField(
                                     value = fuAnswer,
                                     onValueChange = {
                                         fuAnswer = it
-                                        Prefs.setDraft(context, fuDraftKey, it)
                                     },
                                     placeholder = { Text("输入追问回答…", style = MaterialTheme.typography.bodyMedium) },
                                     modifier = Modifier.fillMaxWidth(),

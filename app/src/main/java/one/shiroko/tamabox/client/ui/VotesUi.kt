@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,6 +29,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -35,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -125,6 +128,7 @@ private fun copyText(context: Context, label: String, text: String) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VotesScreen(c: AppController) {
     Column(Modifier.fillMaxSize()) {
@@ -153,6 +157,11 @@ fun VotesScreen(c: AppController) {
                 }
             }
         }
+        PullToRefreshBox(
+            isRefreshing = c.votesLoading,
+            onRefresh = { c.loadVotes(true) },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 18.dp),
@@ -168,9 +177,11 @@ fun VotesScreen(c: AppController) {
             item {
                 if (c.votesLoading) LoadingBox("正在加载投票…")
                 else if (c.votesHasMore) {
+                    LaunchedEffect(c.votes.size, c.votesHasMore) { c.loadVotes(false) }
                     TextButton(onClick = { c.loadVotes(false) }, modifier = Modifier.fillMaxWidth()) { Text("加载更多") }
                 }
             }
+        }
         }
     }
 }
@@ -411,14 +422,14 @@ private fun VoteDetailBody(
             Button(
                 onClick = { c.loadVoteResults() },
                 enabled = !c.voteResultsLoading,
-                modifier = Modifier.weight(1f).height(46.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
             ) {
                 if (c.voteResultsLoading) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                 else Text(if (c.voteResultsJson != null) "刷新结果" else "查看结果")
             }
             OutlinedButton(
                 onClick = { c.exportVoteCsv() },
-                modifier = Modifier.height(46.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
             ) { Text("导出 CSV") }
         }
 
@@ -427,7 +438,7 @@ private fun VoteDetailBody(
         }
         c.voteResultsJson?.let { res ->
             SectionTitle("投票结果")
-            VoteResultsView(res)
+                VoteResultsView(c, res)
         }
         Spacer(Modifier.height(18.dp))
     }
@@ -669,12 +680,12 @@ fun VoteEditScreen(c: AppController, initialId: Long) {
                     OutlinedButton(
                         onClick = { c.saveVote(initialId, buildPayload(), false) },
                         enabled = !c.busy && title.isNotBlank(),
-                        modifier = Modifier.weight(1f).height(46.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) { Text("保存草稿") }
                     Button(
                         onClick = { c.saveVote(initialId, buildPayload(), true) },
                         enabled = !c.busy && title.isNotBlank(),
-                        modifier = Modifier.weight(1f).height(46.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) { Text(if (c.busy) "保存中…" else "保存并发布") }
                 }
             }

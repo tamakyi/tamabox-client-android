@@ -62,9 +62,11 @@ import one.shiroko.tamabox.client.core.VersionStatus
 import one.shiroko.tamabox.client.core.VoteDetail
 import one.shiroko.tamabox.client.core.VoteResultsFormatter
 import one.shiroko.tamabox.client.core.VoteSummary
+import one.shiroko.tamabox.client.core.optText
 import one.shiroko.tamabox.client.service.NotificationService
 import one.shiroko.tamabox.client.service.Notifications
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -235,6 +237,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         private set
     var chatError by mutableStateOf("")
         private set
+    var chatLoadingOlder by mutableStateOf(false)
+        private set
     var sendingChat by mutableStateOf(false)
         private set
 
@@ -265,6 +269,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     var voteResultsJson by mutableStateOf<JSONObject?>(null)
         private set
     var voteResultsLoading by mutableStateOf(false)
+        private set
+    var voteRepliesLoading by mutableStateOf(false)
+        private set
+    var voteReplyQuery by mutableStateOf("")
         private set
     var editorVoteId by mutableStateOf(0L)
         private set
@@ -326,6 +334,22 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     private var exploreRequestSeq = 0L
     private var insightsRequestSeq = 0L
     private var settingsRequestSeq = 0L
+    private var questionsLoadedAt = 0L
+    private var chatsLoadedAt = 0L
+    private var votesLoadedAt = 0L
+    private var exploreLoadedAt = 0L
+    private var settingsLoadedAt = 0L
+    private var questionsRefreshJob: Job? = null
+    private var pendingAutoReadId: Long? = null
+    private var updateCheckSeq = 0L
+    private var exploreAggregates: ExploreData? = null
+    private var exploreAggregatesAt = 0L
+    private var exploreAggregatesServer = ""
+    @Volatile
+    private var appInForeground = true
+
+    private fun isStale(loadedAt: Long, ttlMs: Long = 60_000L): Boolean =
+        loadedAt <= 0L || System.currentTimeMillis() - loadedAt > ttlMs
 
     init {
         refreshSystemStatus()
@@ -362,11 +386,23 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         tab = index
         statusMessage = ""
         when (index) {
-            TAB_QUESTIONS -> if (!questionsLoaded) openActiveSite()
-            TAB_CHATS -> if (!chatsLoaded) loadChats(true)
-            TAB_VOTES -> if (!votesLoaded) loadVotes(true)
-            TAB_EXPLORE -> if (!exploreLoaded) loadExplore()
-            TAB_ME -> if (!settingsLoaded) loadSettings()
+            TAB_QUESTIONS -> when {
+                !questionsLoaded -> openActiveSite()
+                isStale(questionsLoadedAt) -> loadQuestions(true, silent = true)
+            }
+            TAB_CHATS -> when {
+                !chatsLoaded -> loadChats(true)
+                isStale(chatsLoadedAt) -> loadChats(true, silent = true)
+            }
+            TAB_VOTES -> when {
+                !votesLoaded -> loadVotes(true)
+                isStale(votesLoadedAt) -> loadVotes(true, silent = true)
+            }
+            TAB_EXPLORE -> if (!exploreLoaded || isStale(exploreLoadedAt)) loadExplore()
+            TAB_ME -> when {
+                !settingsLoaded -> loadSettings()
+                isStale(settingsLoadedAt) -> loadSettings(showLoading = false)
+            }
         }
     }
 
@@ -379,6 +415,12 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     private fun resetWorkspace() {
+        updateCheckSeq += 1
+        silentUpdateJob?.cancel()
+        silentUpdateJob = null
+        questionsRefreshJob?.cancel()
+        questionsRefreshJob = null
+        pendingAutoReadId = null
         questionsJob?.cancel()
         questionsJob = null
         questionsRequestSeq += 1
@@ -393,6 +435,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         exploreRequestSeq += 1
         insightsRequestSeq += 1
         settingsRequestSeq += 1
+        questionsLoadedAt = 0L
+        chatsLoadedAt = 0L
+        votesLoadedAt = 0L
+        exploreLoadedAt = 0L
+        settingsLoadedAt = 0L
         exploreRandomLoading = false
         workspaceError = ""
         workspaceLoading = false
@@ -421,6 +468,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         chat = null
         chatToken = ""
         chatLoading = false
+        chatLoadingOlder = false
         chatError = ""
         votes = emptyList()
         votesLoading = false
@@ -435,11 +483,16 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         voteResultsText = ""
         voteResultsJson = null
         voteResultsLoading = false
+        voteRepliesLoading = false
+        voteReplyQuery = ""
         explore = null
         exploreLoading = false
         exploreLoaded = false
         exploreError = ""
         explorePage = 1
+        exploreAggregates = null
+        exploreAggregatesAt = 0L
+        exploreAggregatesServer = ""
         exploreQuery = ""
         exploreSort = "latest"
         insights = null
@@ -510,7 +563,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 questionsHasMore = page.hasMore
                 questionStats = page.stats
                 questionsLoaded = true
+                questionsLoadedAt = System.currentTimeMillis()
                 workspaceLoading = false
+                maybeCheckUpdateSilently()
                 val focus = pendingFocusQuestionId
                 pendingFocusQuestionId = null
                 if (focus != null) {
@@ -556,7 +611,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     /** 统一的异步 API 调用：401 清理失效密钥，其他错误提示重试。回调在主线程。 */
     private fun <T> apiCall(
         key: KeyFile,
-        block: (KeyFile) -> T,
+        block: suspend (KeyFile) -> T,
         onOk: (T) -> Unit,
         onErr: (String) -> Unit = { toast(it) },
     ) {
@@ -624,6 +679,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 page.stats?.let { questionStats = it }
                 questionsLoading = false
                 questionsLoaded = true
+                questionsLoadedAt = System.currentTimeMillis()
                 questionsError = ""
             } catch (e: CancellationException) {
                 throw e
@@ -638,7 +694,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
     }
 
-    fun refreshQuestions() = loadQuestions(true)
     fun loadMoreQuestions() = loadQuestions(false)
 
     // ── 提问详情与操作 ──────────────────────────────────────────────
@@ -647,6 +702,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         questionId = id
         question = null
         questionError = ""
+        pendingAutoReadId = id
         navigate(Screen.QuestionDetail(id))
         loadQuestion(id)
     }
@@ -665,6 +721,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     question = d
                     questionLoading = false
                     questionError = ""
+                    if (pendingAutoReadId == id) {
+                        pendingAutoReadId = null
+                        // 打开未读提问详情即自动标为已读，并同步列表/统计，不再额外拉详情与列表。
+                        if (!d.isRead) markQuestionRead(id)
+                    }
                 }
             },
             { msg ->
@@ -685,6 +746,12 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             }
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: "image.jpg"
         val mime = resolver.getType(uri) ?: "image/jpeg"
+        // 上传前复用分享流程的压缩（≤1600px / JPEG85），12MB 原图典型降至几百 KB。
+        val compressed = compressImage(uri)
+        if (compressed != null && compressed.isNotEmpty() && compressed.size <= 12 * 1024 * 1024) {
+            val base = name.substringBeforeLast('.', name).ifBlank { "image" }
+            return UploadImage("$base.jpg", "image/jpeg", compressed)
+        }
         val bytes = readLimitedBytes(uri, 12L * 1024 * 1024)
         if (bytes.isEmpty()) throw ApiException("选择的图片为空")
         return UploadImage(name, mime, bytes)
@@ -751,8 +818,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     question = detail
                     answerSuccessTick += 1
                 }
+                applyQuestionDetail(detail)
                 toast(msg.ifBlank { "回答已发布" })
-                loadQuestions(true, silent = true)
+                scheduleQuestionListRefresh()
             },
             { msg -> answering = false; toast(msg) },
         )
@@ -775,18 +843,114 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     question = detail
                     answerSuccessTick += 1
                 }
+                applyQuestionDetail(detail)
                 toast(msg.ifBlank { "追问回答已发布" })
-                loadQuestions(true, silent = true)
+                scheduleQuestionListRefresh()
             },
             { msg -> answering = false; toast(msg) },
         )
     }
 
-    private fun afterQuestionAction() {
-        if (screen is Screen.QuestionDetail && questionId > 0) {
-            loadQuestion(questionId, showLoading = false)
+    /** 本地合并服务端返回的最新详情，并同步列表条目与统计。 */
+    private fun applyQuestionDetail(detail: QuestionDetail) {
+        if (detail.id <= 0) return
+        if (question?.id == detail.id) question = detail
+        val old = questions.firstOrNull { it.id == detail.id } ?: return
+        val updated = old.copy(
+            isAnswered = detail.isAnswered,
+            isRead = detail.isRead,
+            isPrivate = detail.isPrivate,
+            isPinned = detail.isPinned,
+            reportCount = detail.reportCount,
+        )
+        questions = questions.map { if (it.id == detail.id) updated else it }
+        adjustQuestionStats(old, updated)
+    }
+
+    /** 仅就地修改已读/置顶/私密标记，不触发任何重取。 */
+    private fun applyQuestionFlags(
+        id: Long,
+        isRead: Boolean? = null,
+        isPinned: Boolean? = null,
+        isPrivate: Boolean? = null,
+    ) {
+        val d = question
+        if (d != null && d.id == id) {
+            question = d.copy(
+                isRead = isRead ?: d.isRead,
+                isPinned = isPinned ?: d.isPinned,
+                isPrivate = isPrivate ?: d.isPrivate,
+            )
         }
-        loadQuestions(true, silent = true)
+        val old = questions.firstOrNull { it.id == id } ?: return
+        val updated = old.copy(
+            isRead = isRead ?: old.isRead,
+            isPinned = isPinned ?: old.isPinned,
+            isPrivate = isPrivate ?: old.isPrivate,
+        )
+        if (updated != old) {
+            questions = questions.map { if (it.id == id) updated else it }
+            adjustQuestionStats(old, updated)
+        }
+    }
+
+    private fun adjustQuestionStats(old: QuestionListItem, new: QuestionListItem) {
+        val s = questionStats ?: return
+        var out = s
+        if (old.isRead != new.isRead) {
+            out = if (new.isRead) out.copy(read = out.read + 1, unread = (out.unread - 1).coerceAtLeast(0))
+            else out.copy(read = (out.read - 1).coerceAtLeast(0), unread = out.unread + 1)
+        }
+        if (old.isAnswered != new.isAnswered) {
+            out = if (new.isAnswered) out.copy(answered = out.answered + 1, unanswered = (out.unanswered - 1).coerceAtLeast(0))
+            else out.copy(answered = (out.answered - 1).coerceAtLeast(0), unanswered = out.unanswered + 1)
+        }
+        if (old.isPinned != new.isPinned) {
+            out = out.copy(pinned = if (new.isPinned) out.pinned + 1 else (out.pinned - 1).coerceAtLeast(0))
+        }
+        if (old.isPrivate != new.isPrivate) {
+            out = out.copy(private = if (new.isPrivate) out.private + 1 else (out.private - 1).coerceAtLeast(0))
+        }
+        questionStats = out
+    }
+
+    private fun removeQuestionLocally(id: Long) {
+        val old = questions.firstOrNull { it.id == id }
+        questions = questions.filterNot { it.id == id }
+        if (old != null) {
+            questionStats = questionStats?.let { s ->
+                s.copy(
+                    total = (s.total - 1).coerceAtLeast(0),
+                    answered = if (old.isAnswered) (s.answered - 1).coerceAtLeast(0) else s.answered,
+                    unanswered = if (!old.isAnswered) (s.unanswered - 1).coerceAtLeast(0) else s.unanswered,
+                    read = if (old.isRead) (s.read - 1).coerceAtLeast(0) else s.read,
+                    unread = if (!old.isRead) (s.unread - 1).coerceAtLeast(0) else s.unread,
+                    private = if (old.isPrivate) (s.private - 1).coerceAtLeast(0) else s.private,
+                    pinned = if (old.isPinned) (s.pinned - 1).coerceAtLeast(0) else s.pinned,
+                )
+            }
+        }
+        if (questionId == id) question = null
+    }
+
+    /** 写操作后只做一次 2 秒防抖的静默列表校准，批量操作合并为一个请求。 */
+    private fun scheduleQuestionListRefresh() {
+        if (!questionsLoaded) return
+        questionsRefreshJob?.cancel()
+        questionsRefreshJob = scope.launch {
+            delay(2_000)
+            loadQuestions(true, silent = true)
+        }
+    }
+
+    private fun markQuestionRead(id: Long) {
+        val key = app.profiles.active() ?: return
+        apiCall(
+            key,
+            { k -> app.clientApi.questionSetRead(k.server, k.token, id) },
+            { res -> applyQuestionFlags(id, isRead = res.isRead ?: true); scheduleQuestionListRefresh() },
+            { _ -> /* 自动已读失败保持未读，不打断阅读 */ },
+        )
     }
 
     fun toggleQuestionRead() {
@@ -798,14 +962,24 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 if (q.isRead) app.clientApi.questionSetUnread(k.server, k.token, q.id)
                 else app.clientApi.questionSetRead(k.server, k.token, q.id)
             },
-            { afterQuestionAction() },
+            { res ->
+                applyQuestionFlags(q.id, isRead = res.isRead ?: !q.isRead)
+                scheduleQuestionListRefresh()
+            },
         )
     }
 
     fun toggleQuestionPin() {
         val q = question ?: return
         val key = app.profiles.active() ?: return
-        apiCall(key, { k -> app.clientApi.questionTogglePin(k.server, k.token, q.id) }, { afterQuestionAction() })
+        apiCall(
+            key,
+            { k -> app.clientApi.questionTogglePin(k.server, k.token, q.id) },
+            { res ->
+                applyQuestionFlags(q.id, isPinned = res.isPinned ?: !q.isPinned)
+                scheduleQuestionListRefresh()
+            },
+        )
     }
 
     fun toggleQuestionPrivate() {
@@ -817,7 +991,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 if (q.isPrivate) app.clientApi.questionSetPublic(k.server, k.token, q.id)
                 else app.clientApi.questionSetPrivate(k.server, k.token, q.id)
             },
-            { afterQuestionAction() },
+            { res ->
+                applyQuestionFlags(q.id, isPrivate = res.isPrivate ?: !q.isPrivate)
+                scheduleQuestionListRefresh()
+            },
         )
     }
 
@@ -830,7 +1007,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             {
                 toast("提问已删除")
                 if (screen is Screen.QuestionDetail && questionId == q.id) goBack()
-                loadQuestions(true, silent = true)
+                removeQuestionLocally(q.id)
+                scheduleQuestionListRefresh()
             },
         )
     }
@@ -843,7 +1021,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { k -> app.clientApi.questionNextUnread(k.server, k.token, q.id) },
             { res ->
                 if (screen !is Screen.QuestionDetail || questionId != q.id) return@apiCall
-                if (res.nextUnreadId > 0) openQuestion(res.nextUnreadId) else toast("没有更多未读提问")
+                if (res.nextUnreadId > 0) {
+                    openQuestion(res.nextUnreadId)
+                    scheduleQuestionListRefresh()
+                } else toast("没有更多未读提问")
             },
         )
     }
@@ -871,6 +1052,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 chatsTotal = page.total
                 chatsLoading = false
                 chatsLoaded = true
+                chatsLoadedAt = System.currentTimeMillis()
                 chatsError = ""
             } catch (e: CancellationException) {
                 throw e
@@ -889,34 +1071,64 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         chatToken = token
         chat = null
         chatError = ""
+        chatLoadingOlder = false
+        chatLoading = false
         navigate(Screen.ChatDetail(token))
         loadChat(token)
     }
 
-    fun loadChat(token: String = chatToken, showLoading: Boolean = true) {
+    fun loadChat(token: String = chatToken, showLoading: Boolean = true, beforeId: Long? = null) {
         val key = app.profiles.active() ?: return
-        if (showLoading) {
+        if (showLoading && beforeId == null) {
             chatLoading = true
             chatError = ""
         }
         apiCall(
             key,
-            { k -> app.clientApi.getChat(k.server, k.token, token) },
+            { k -> app.clientApi.getChat(k.server, k.token, token, limit = 30, beforeId = beforeId) },
             { d ->
                 if (token == chatToken) {
-                    chat = d
-                    chatLoading = false
-                    chatError = ""
+                    if (beforeId != null) {
+                        val current = chat
+                        if (current != null && current.token == token) {
+                            // 服务端按 id 倒序取一页后反转为时间正序；合并后按 id 去重排序。
+                            val merged = LinkedHashMap<Long, ChatMessage>()
+                            d.messages.forEach { merged[it.id] = it }
+                            current.messages.forEach { merged[it.id] = it }
+                            chat = d.copy(messages = merged.values.sortedBy { it.id })
+                        } else {
+                            chat = d
+                        }
+                        chatLoadingOlder = false
+                    } else {
+                        chat = d
+                        chatLoading = false
+                        chatError = ""
+                        chatLoadingOlder = false
+                    }
                 }
             },
             { msg ->
                 if (token == chatToken) {
-                    chatLoading = false
-                    chatError = msg
-                    if (showLoading) toast(msg)
+                    if (beforeId != null) {
+                        chatLoadingOlder = false
+                        toast(msg)
+                    } else {
+                        chatLoading = false
+                        chatError = msg
+                        if (showLoading) toast(msg)
+                    }
                 }
             },
         )
+    }
+
+    fun loadChatOlder() {
+        val current = chat ?: return
+        if (chatLoadingOlder || !current.hasMore) return
+        val cursor = current.nextCursor.toLongOrNull() ?: return
+        chatLoadingOlder = true
+        loadChat(chatToken, showLoading = false, beforeId = cursor)
     }
 
     fun sendChatMessage(content: String, imageUri: Uri?) {
@@ -939,18 +1151,31 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 // 发送期间若已切到别的会话，不要把旧消息追加到新会话里。
                 if (token == chatToken) {
                     val current = chat
-                    if (current != null && current.token == token && res.message != null) {
+                    val message = res.message
+                    if (current != null && current.token == token) {
+                        val appended = message != null && current.messages.none { it.id == message.id }
+                        val messages = if (appended) current.messages + message!! else current.messages
+                        val newCount = res.messageCount.takeIf { it > 0 } ?: messages.size
                         chat = current.copy(
-                            messages = current.messages + res.message,
-                            messageCount = res.messageCount,
-                            maxMessages = res.maxMessages,
-                            isClosed = res.isClosed,
-                            canSend = res.canSend,
+                            messages = messages,
+                            messageCount = newCount,
+                            maxMessages = res.maxMessages.takeIf { it > 0 } ?: current.maxMessages,
+                            isClosed = if (res.messageCount > 0) res.isClosed else current.isClosed,
+                            canSend = if (res.messageCount > 0) res.canSend else current.canSend,
                         )
+                        if (appended) {
+                            // 只增量更新会话列表摘要，不再重取整份会话与列表。
+                            chats = chats.map { item ->
+                                if (item.token != token) item
+                                else item.copy(
+                                    messageCount = newCount,
+                                    maxMessages = res.maxMessages.takeIf { it > 0 } ?: item.maxMessages,
+                                    isClosed = if (res.messageCount > 0) res.isClosed else item.isClosed,
+                                )
+                            }
+                        }
                     }
-                    loadChat(token, showLoading = false)
                 }
-                loadChats(true, silent = true)
             },
             { msg -> sendingChat = false; toast(msg) },
         )
@@ -966,10 +1191,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { blocked ->
                 if (token == chatToken) {
                     chat = chat?.copy(isBlocked = blocked)
+                    chats = chats.map { if (it.token == token) it.copy(isBlocked = blocked) else it }
+                    // 拉黑后服务端会隐藏对方消息内容，需要一次详情刷新以应用脱敏结果。
                     loadChat(token, showLoading = false)
                 }
                 toast(if (blocked) "已拉黑该会话" else "已取消拉黑")
-                loadChats(true, silent = true)
             },
         )
     }
@@ -984,7 +1210,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             {
                 toast("会话已删除")
                 if (screen is Screen.ChatDetail && chatToken == token) goBack()
-                loadChats(true, silent = true)
+                chats = chats.filterNot { it.token == token }
+                chatsTotal = (chatsTotal - 1).coerceAtLeast(0)
             },
         )
     }
@@ -1018,6 +1245,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 votesHasMore = page.hasMore
                 votesLoading = false
                 votesLoaded = true
+                votesLoadedAt = System.currentTimeMillis()
                 votesError = ""
                 val token = pendingVoteToken
                 if (token != null) {
@@ -1046,6 +1274,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         voteResultsText = ""
         voteResultsJson = null
         voteResultsLoading = false
+        voteRepliesLoading = false
+        voteReplyQuery = ""
         navigate(Screen.VoteDetail(id))
         loadVote(id)
     }
@@ -1076,22 +1306,79 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         )
     }
 
-    fun loadVoteResults() {
+    fun loadVoteResults() = loadVoteResultsPage(query = "", offset = 0, append = false)
+
+    fun searchVoteReplies(query: String) {
+        val q = query.trim()
+        voteReplyQuery = q
+        loadVoteResultsPage(q, offset = 0, append = false)
+    }
+
+    fun loadMoreVoteReplies() {
+        val obj = voteResultsJson ?: return
+        if (!obj.optBoolean("text_reply_paged", false) || !obj.optBoolean("text_reply_has_more", false)) return
+        val next = obj.optInt("text_reply_next_offset", -1)
+        val offset = if (next >= 0) next else (obj.optJSONArray("text_reply_items")?.length() ?: 0)
+        loadVoteResultsPage(voteReplyQuery, offset, append = true)
+    }
+
+    private fun mergeVoteReplyPages(base: JSONObject?, next: JSONObject): JSONObject {
+        if (base == null || !base.optBoolean("text_reply_paged", false)) return next
+        val merged = JSONObject(base.toString())
+        val items = JSONArray()
+        base.optJSONArray("text_reply_items")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { items.put(it) }
+        }
+        next.optJSONArray("text_reply_items")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { items.put(it) }
+        }
+        merged.put("text_reply_items", items)
+        merged.put("text_reply_total", next.optLong("text_reply_total", base.optLong("text_reply_total", 0)))
+        merged.put("text_reply_has_more", next.optBoolean("text_reply_has_more", false))
+        if (next.has("text_reply_next_offset")) {
+            merged.put("text_reply_next_offset", next.optInt("text_reply_next_offset"))
+        } else {
+            merged.remove("text_reply_next_offset")
+        }
+        merged.put("text_reply_paged", true)
+        return merged
+    }
+
+    private fun loadVoteResultsPage(query: String, offset: Int, append: Boolean) {
         val key = app.profiles.active() ?: return
         val id = voteId
-        if (id <= 0 || voteResultsLoading) return
-        voteResultsLoading = true
+        if (id <= 0 || voteResultsLoading || voteRepliesLoading) return
+        if (append) {
+            val current = voteResultsJson ?: return
+            if (!current.optBoolean("text_reply_paged", false)) return
+            voteRepliesLoading = true
+        } else {
+            voteResultsLoading = true
+        }
         apiCall(
             key,
-            { k -> app.clientApi.voteResults(k.server, k.token, id) },
+            { k ->
+                app.clientApi.voteResults(
+                    k.server, k.token, id,
+                    textLimit = 20, textOffset = offset, textQuery = query.ifBlank { null },
+                )
+            },
             { obj ->
                 if (id == voteId) {
+                    val merged = if (append) mergeVoteReplyPages(voteResultsJson, obj) else obj
+                    voteResultsText = VoteResultsFormatter.format(merged)
+                    voteResultsJson = merged
                     voteResultsLoading = false
-                    voteResultsText = VoteResultsFormatter.format(obj)
-                    voteResultsJson = obj
+                    voteRepliesLoading = false
                 }
             },
-            { msg -> if (id == voteId) voteResultsLoading = false; toast(msg) },
+            { msg ->
+                if (id == voteId) {
+                    voteResultsLoading = false
+                    voteRepliesLoading = false
+                }
+                toast(msg)
+            },
         )
     }
 
@@ -1101,12 +1388,40 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         if (id <= 0) return
         apiCall(
             key,
-            { k -> app.clientApi.exportVoteCsv(k.server, k.token, id) },
-            { bytes ->
-                val saved = ExportFiles.save(context, "vote_${id}.csv", "text/csv", bytes)
-                toast(if (saved != null) "已导出：$saved" else "保存 CSV 失败")
+            { k ->
+                ExportFiles.saveStream(context, "vote_${id}.csv", "text/csv") { out ->
+                    app.clientApi.exportVoteCsvTo(k.server, k.token, id, out)
+                }
             },
+            { saved -> toast(if (saved != null) "已导出：$saved" else "保存 CSV 失败") },
         )
+    }
+
+    private fun upsertVoteSummary(summary: VoteSummary) {
+        val matchesFilter = voteFilter.isBlank() ||
+            summary.status == voteFilter || summary.effectiveStatus == voteFilter
+        if (!matchesFilter) {
+            votes = votes.filterNot { it.id == summary.id }
+            return
+        }
+        val index = votes.indexOfFirst { it.id == summary.id }
+        votes = if (index >= 0) {
+            votes.map { if (it.id == summary.id) summary else it }
+        } else {
+            listOf(summary) + votes
+        }
+    }
+
+    private fun showSavedVoteDetail(detail: VoteDetail) {
+        voteId = detail.vote.id
+        vote = detail
+        voteLoading = false
+        voteError = ""
+        voteResultsText = ""
+        voteResultsJson = null
+        voteResultsLoading = false
+        voteRepliesLoading = false
+        voteReplyQuery = ""
     }
 
     fun publishVote() {
@@ -1117,8 +1432,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { k -> app.clientApi.publishVote(k.server, k.token, id) },
             { d ->
                 if (id == voteId) vote = d
+                upsertVoteSummary(d.vote)
                 toast("投票已发布")
-                loadVotes(true, silent = true)
             },
         )
     }
@@ -1131,8 +1446,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { k -> app.clientApi.closeVote(k.server, k.token, id) },
             { d ->
                 if (id == voteId) vote = d
+                upsertVoteSummary(d.vote)
                 toast("投票已结束")
-                loadVotes(true, silent = true)
             },
         )
     }
@@ -1146,7 +1461,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             {
                 toast("投票已删除")
                 if (screen is Screen.VoteDetail && voteId == id) goBack()
-                loadVotes(true, silent = true)
+                votes = votes.filterNot { it.id == id }
+                if (voteId == id) vote = null
             },
         )
     }
@@ -1178,10 +1494,17 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             { out ->
                 busy = false
                 toast(if (publish) "投票已发布" else "投票已保存")
-                loadVotes(true, silent = true)
+                upsertVoteSummary(out.vote)
                 if (screen is Screen.VoteEdit) {
                     goBack()
-                    if (id > 0) loadVote(out.vote.id, showLoading = false) else openVote(out.vote.id)
+                    if (screen is Screen.VoteDetail && voteId == out.vote.id) {
+                        showSavedVoteDetail(out)
+                    } else if (screen is Screen.Main) {
+                        showSavedVoteDetail(out)
+                        navigate(Screen.VoteDetail(out.vote.id))
+                    } else {
+                        showSavedVoteDetail(out)
+                    }
                 }
             },
             { msg -> busy = false; toast(msg) },
@@ -1223,20 +1546,42 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         val query = exploreQuery
         val sort = exploreSort
         val page = explorePage
+        val now = System.currentTimeMillis()
+        // 热门标签/推荐箱主/热门投票/公开投票是全局聚合块，与搜索词、排序、页码无关：
+        // 首次或缓存过期时取全量，之后 10 分钟内翻页/改排序/搜索只发 include=users。
+        val needAggregates = exploreAggregates == null ||
+            exploreAggregatesServer != server ||
+            now - exploreAggregatesAt > 10 * 60 * 1000L
+        val include = if (needAggregates) null else "users"
         val requestId = ++exploreRequestSeq
         // 筛选条件变化时取消旧请求，避免旧结果覆盖新筛选，也避免加载中被丢弃。
         exploreJob?.cancel()
         exploreJob = scope.launch {
             try {
                 val data = withContext(Dispatchers.IO) {
-                    app.clientApi.explore(server, query, sort, page)
+                    app.clientApi.explore(server, query, sort, page, include)
                 }
                 if (!isCurrent(key) || requestId != exploreRequestSeq) return@launch
-                explore = data
+                val viewData = if (needAggregates) {
+                    exploreAggregates = data.copy(users = emptyList())
+                    exploreAggregatesAt = System.currentTimeMillis()
+                    exploreAggregatesServer = server
+                    data
+                } else {
+                    val agg = exploreAggregates
+                    data.copy(
+                        hotTags = agg?.hotTags.orEmpty(),
+                        recommendUsers = agg?.recommendUsers.orEmpty(),
+                        hotVotes = agg?.hotVotes.orEmpty(),
+                        allVotes = agg?.allVotes.orEmpty(),
+                    )
+                }
+                explore = viewData
                 explorePage = data.page
                 exploreSort = data.sort.ifBlank { sort }
                 exploreQuery = data.keyword
                 exploreLoaded = true
+                exploreLoadedAt = System.currentTimeMillis()
                 exploreLoading = false
                 exploreError = ""
             } catch (e: CancellationException) {
@@ -1259,6 +1604,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 val users = withContext(Dispatchers.IO) { app.clientApi.exploreRandom(key.server) }
                 if (!isCurrent(key)) return@launch
                 explore = explore?.copy(recommendUsers = users)
+                exploreAggregates = exploreAggregates?.copy(recommendUsers = users)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1319,6 +1665,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 if (requestId != settingsRequestSeq) return@apiCall
                 settings = data
                 settingsLoaded = true
+                settingsLoadedAt = System.currentTimeMillis()
                 settingsLoading = false
                 settingsError = ""
             },
@@ -1331,17 +1678,25 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         )
     }
 
-    private fun settingsAction(okMessage: String, block: (KeyFile) -> Unit) {
+    /**
+     * 设置保存统一入口：POST 成功后只用返回值/提交值就地 patch 本地 settings，
+     * 不再重拉整份 settings（避免双倍请求，也避免覆盖其他字段未保存的输入）。
+     */
+    private fun settingsAction(
+        okMessage: String,
+        block: suspend (KeyFile) -> ((ClientSettings) -> ClientSettings)?,
+    ) {
         val key = app.profiles.active() ?: return
         if (busy) return
         busy = true
         apiCall(
             key,
             { k -> block(k) },
-            {
+            { patch ->
                 busy = false
                 toast(okMessage)
-                loadSettings(showLoading = false)
+                val current = settings
+                if (patch != null && current != null) settings = patch(current)
             },
             { msg -> busy = false; toast(msg) },
         )
@@ -1355,6 +1710,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         telegramChatId: String,
         theme: String,
     ) {
+        val previousTheme = settings?.profile?.theme.orEmpty()
         settingsAction("资料已保存") { k ->
             val payload = JSONObject().apply {
                 put("name", name.trim())
@@ -1364,52 +1720,121 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 put("telegram_chat_id", telegramChatId.trim())
             }
             app.clientApi.updateProfile(k.server, k.token, payload)
-            if (theme.isNotBlank() && theme != settings?.profile?.theme) {
-                app.clientApi.updateTheme(k.server, k.token, theme)
+            var savedTheme = previousTheme
+            if (theme != previousTheme) {
+                val o = app.clientApi.updateTheme(k.server, k.token, theme)
+                savedTheme = if (o.has("theme")) o.optText("theme") else theme
+            }
+            val finalTheme = savedTheme;
+            { s: ClientSettings ->
+                s.copy(
+                    user = s.user.copy(
+                        name = name.trim(),
+                        language = language,
+                        notifyEmail = notifyEmail,
+                        telegramChatId = telegramChatId.trim(),
+                    ),
+                    profile = s.profile.copy(intro = intro.trim(), theme = finalTheme),
+                )
             }
         }
     }
 
-    fun saveTheme(slug: String) {
-        settingsAction("主题已保存") { k -> app.clientApi.updateTheme(k.server, k.token, slug) }
-    }
-
     fun saveChatSettings(maxMessages: Int, dailyLimit: Int) {
         settingsAction("私聊设置已保存") { k ->
-            app.clientApi.updateChatSettings(k.server, k.token, maxMessages, dailyLimit)
+            val o = app.clientApi.updateChatSettings(k.server, k.token, maxMessages, dailyLimit)
+            val savedMax = if (o.has("chat_max_messages")) o.optInt("chat_max_messages", maxMessages) else maxMessages
+            val savedDaily = if (o.has("chat_daily_limit")) o.optInt("chat_daily_limit", dailyLimit) else dailyLimit;
+            { s: ClientSettings ->
+                s.copy(user = s.user.copy(chatMaxMessages = savedMax, dailyMessageLimit = savedDaily))
+            }
         }
     }
 
     fun saveFeature(payload: JSONObject) {
-        settingsAction("功能设置已保存") { k -> app.clientApi.updateFeature(k.server, k.token, payload) }
+        val featureKey = payload.optString("feature")
+        val enabled = payload.optBoolean("enabled")
+        val quota = payload.optLong("quota_limit", 0)
+        settingsAction("功能设置已保存") { k ->
+            app.clientApi.updateFeature(k.server, k.token, payload);
+            { s: ClientSettings ->
+                val f = s.features[featureKey]
+                if (f == null) s else {
+                    val toggled = f.enabled != enabled
+                    s.copy(
+                        features = s.features + (featureKey to f.copy(
+                            enabled = enabled,
+                            quotaLimit = quota,
+                            open = if (!enabled) false else if (toggled) true else f.open,
+                            reason = if (toggled && enabled) "" else f.reason,
+                        )),
+                    )
+                }
+            }
+        }
     }
 
     fun resetFeatureQuota(feature: String) {
-        settingsAction("收集计数已清零") { k -> app.clientApi.resetFeatureQuota(k.server, k.token, feature) }
+        settingsAction("收集计数已清零") { k ->
+            app.clientApi.resetFeatureQuota(k.server, k.token, feature);
+            { s: ClientSettings ->
+                val f = s.features[feature]
+                if (f == null) s else s.copy(features = s.features + (feature to f.copy(quotaCount = 0)))
+            }
+        }
     }
 
     fun savePagePassword(password: String) {
-        settingsAction("页面访问密码已更新") { k -> app.clientApi.updatePagePassword(k.server, k.token, password) }
+        settingsAction("页面访问密码已更新") { k ->
+            val o = app.clientApi.updatePagePassword(k.server, k.token, password)
+            val has = if (o.has("has_page_password")) o.optBoolean("has_page_password") else password.isNotBlank();
+            { s: ClientSettings -> s.copy(security = s.security.copy(hasPagePassword = has)) }
+        }
     }
 
     fun saveAskPassword(password: String) {
-        settingsAction("提问密码已更新") { k -> app.clientApi.updateAskPassword(k.server, k.token, password) }
+        settingsAction("提问密码已更新") { k ->
+            val o = app.clientApi.updateAskPassword(k.server, k.token, password)
+            val has = if (o.has("has_ask_password")) o.optBoolean("has_ask_password") else password.isNotBlank();
+            { s: ClientSettings -> s.copy(security = s.security.copy(hasAskPassword = has)) }
+        }
     }
 
     fun saveHarassment(registerOnly: Boolean) {
-        settingsAction("防骚扰设置已保存") { k -> app.clientApi.updateHarassment(k.server, k.token, registerOnly) }
+        settingsAction("防骚扰设置已保存") { k ->
+            val o = app.clientApi.updateHarassment(k.server, k.token, registerOnly)
+            val saved = if (o.has("register_only")) o.optBoolean("register_only") else registerOnly;
+            { s: ClientSettings -> s.copy(security = s.security.copy(harassmentRegisterOnly = saved)) }
+        }
     }
 
     fun saveBlockWords(words: String) {
-        settingsAction("屏蔽词已保存") { k -> app.clientApi.updateBlockWords(k.server, k.token, words) }
+        settingsAction("屏蔽词已保存") { k ->
+            val o = app.clientApi.updateBlockWords(k.server, k.token, words)
+            val saved = if (o.has("block_words")) o.optText("block_words") else words;
+            { s: ClientSettings -> s.copy(security = s.security.copy(blockWords = saved)) }
+        }
     }
 
     fun saveStrictness(strictness: String) {
-        settingsAction("审核严格度已保存") { k -> app.clientApi.updateModerationStrictness(k.server, k.token, strictness) }
+        settingsAction("审核严格度已保存") { k ->
+            val o = app.clientApi.updateModerationStrictness(k.server, k.token, strictness)
+            val saved = o.optText("strictness").ifBlank { strictness };
+            { s: ClientSettings ->
+                s.copy(security = s.security.copy(moderationStrictness = saved, effectiveStrictness = saved))
+            }
+        }
     }
 
     fun saveTags(tags: String, showInHome: Boolean) {
-        settingsAction("标签已保存") { k -> app.clientApi.updateTags(k.server, k.token, tags, showInHome) }
+        settingsAction("标签已保存") { k ->
+            val o = app.clientApi.updateTags(k.server, k.token, tags, showInHome)
+            val savedTags = if (o.has("tags")) o.optText("tags") else tags
+            val savedShow = if (o.has("show_in_home")) o.optBoolean("show_in_home") else showInHome;
+            { s: ClientSettings ->
+                s.copy(user = s.user.copy(tags = savedTags, showInHome = savedShow))
+            }
+        }
     }
 
     fun changePassword(oldPassword: String, newPassword: String, code: String) {
@@ -1435,7 +1860,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         apiCall(
             key,
             { k -> app.clientApi.listClientKeys(k.server, k.token) },
-            { page -> clientKeys = page.items; keysLoading = false },
+            { page ->
+                clientKeys = page.items
+                keysLoading = false
+                settings = settings?.copy(clientKeyPolicy = page.policy)
+            },
             { msg -> keysLoading = false; toast(msg) },
         )
     }
@@ -1452,7 +1881,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 val saved = saveKeyFile(newKey)
                 toast(if (saved != null) "新密钥已保存：$saved" else "保存密钥文件失败")
                 loadClientKeys()
-                loadSettings(showLoading = false)
             },
             { msg -> busy = false; toast(msg) },
         )
@@ -1465,7 +1893,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun revokeClientKey(id: Long) {
-        settingsAction("设备密钥已撤销") { k -> app.clientApi.revokeClientKey(k.server, k.token, id) }
+        val key = app.profiles.active() ?: return
+        if (busy) return
+        busy = true
+        apiCall(
+            key,
+            { k -> app.clientApi.revokeClientKey(k.server, k.token, id) },
+            {
+                busy = false
+                toast("设备密钥已撤销")
+                loadClientKeys()
+            },
+            { msg -> busy = false; toast(msg) },
+        )
     }
 
     fun revokeAllClientKeys(password: String, code: String) {
@@ -1514,7 +1954,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 totpSecret = ""
                 totpUri = ""
                 toast("两步验证已开启，请妥善保存恢复码")
-                loadSettings(showLoading = false)
+                settings = settings?.let { s ->
+                    s.copy(security = s.security.copy(totpEnabled = true, totpPending = false))
+                }
             },
             { msg -> busy = false; toast(msg) },
         )
@@ -1531,7 +1973,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 busy = false
                 recoveryCodes = emptyList()
                 toast("两步验证已关闭")
-                loadSettings(showLoading = false)
+                settings = settings?.let { s ->
+                    s.copy(security = s.security.copy(totpEnabled = false, totpPending = false))
+                }
             },
             { msg -> busy = false; toast(msg) },
         )
@@ -1664,8 +2108,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     scanState = scanState?.copy(terminal = "expired", hint = "二维码已过期，请重新获取")
                     return@launch
                 }
-                delay(2_000)
+                delay(3_000)
                 if (!isActive) return@launch
+                // 应用在后台/熄屏时暂停扫码轮询（过期判断仍会继续），回到前台再恢复。
+                if (!appInForeground) continue
                 val polled = runCatching {
                     withContext(Dispatchers.IO) { app.api.pollScan(server, started.code) }
                 }
@@ -2092,6 +2538,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun lockNow() {
         if (appLockEnabled && biometricAvailable && !locked) {
+            ImageViewer.close()
             locked = true
             unlockMessage = ""
         }
@@ -2169,6 +2616,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
     }
 
+    fun setAppInForeground(active: Boolean) {
+        appInForeground = active
+    }
+
     fun requestIgnoreBatteryOptimization() {
         val pkg = context.packageName
         val launched = runCatching {
@@ -2213,11 +2664,87 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     operator fun get(s: Screen): Boolean = screen == s
 
-    private val updateManager = UpdateManager(context.applicationContext, app.api)
+    private val updateManager = UpdateManager(context.applicationContext, app.api, app.http)
     private var downloadedApk: File? = null
+    private var silentUpdateJob: Job? = null
+
+    private fun updateMessageFor(st: VersionStatus): String = when {
+        st.unsupported ->
+            "当前版本 ${st.current} 已不再受支持，请升级到 ${st.latest.ifEmpty { st.min }}。"
+        st.updateAvailable -> "发现新版本 ${st.latest}（当前 ${st.current}）。"
+        st.latest.isEmpty() -> "未获取到版本信息（站点未配置 Android 版本，GitHub 也不可达）。"
+        else -> "当前已是最新版本（${st.current}）。"
+    }
+
+    private fun saveUpdateNotice(st: VersionStatus) {
+        val o = JSONObject().apply {
+            put("checked_at", System.currentTimeMillis())
+            put("current", st.current)
+            put("latest", st.latest)
+            put("min", st.min)
+            put("update_available", st.updateAvailable)
+            put("unsupported", st.unsupported)
+            put("download_url", st.downloadUrl)
+            put("checksum_url", st.checksumUrl)
+        }
+        Prefs.setUpdateNoticeState(context, o.toString())
+    }
+
+    private fun cachedUpdateStatus(): VersionStatus? {
+        val raw = Prefs.updateNoticeState(context)
+        if (raw.isBlank()) return null
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        return VersionStatus(
+            current = o.optString("current", ClientInfo.versionName()),
+            latest = o.optString("latest", ""),
+            min = o.optString("min", ""),
+            updateAvailable = o.optBoolean("update_available", false),
+            unsupported = o.optBoolean("unsupported", false),
+            downloadUrl = o.optString("download_url", ""),
+            checksumUrl = o.optString("checksum_url", ""),
+        )
+    }
+
+    private fun cachedUpdateCheckedAt(): Long {
+        val raw = Prefs.updateNoticeState(context)
+        if (raw.isBlank()) return 0L
+        return runCatching { JSONObject(raw).optLong("checked_at", 0L) }.getOrDefault(0L)
+    }
+
+    /** 启动后静默检查更新：24 小时内复用缓存；有更新时“我的”页显示角标，不打断用户。 */
+    private fun maybeCheckUpdateSilently() {
+        val now = System.currentTimeMillis()
+        val checkedAt = cachedUpdateCheckedAt()
+        if (checkedAt > 0L && now >= checkedAt && now - checkedAt < 24L * 60 * 60 * 1000) {
+            cachedUpdateStatus()?.let {
+                updateStatus = it
+                if (updateMessage.isBlank()) updateMessage = updateMessageFor(it)
+            }
+            return
+        }
+        if (silentUpdateJob?.isActive == true || busy || updateBusy) return
+        val seq = ++updateCheckSeq
+        val server = app.profiles.active()?.server.orEmpty()
+        silentUpdateJob = scope.launch {
+            val res = runCatching {
+                withContext(Dispatchers.IO) { app.api.fetchVersionStatus(server) }
+            }
+            if (seq != updateCheckSeq) return@launch
+            res.onSuccess { st ->
+                updateStatus = st
+                if (updateMessage.isBlank() || updateMessage.startsWith("正在检查更新")) {
+                    updateMessage = updateMessageFor(st)
+                }
+                saveUpdateNotice(st)
+            }
+            // 静默检查失败不弹 Toast、不覆盖已有提示。
+        }
+    }
 
     fun checkUpdate() {
         if (busy || updateBusy) return
+        val seq = ++updateCheckSeq
+        silentUpdateJob?.cancel()
         scope.launch {
             busy = true
             updateMessage = "正在检查更新…"
@@ -2225,17 +2752,13 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             val res = runCatching { withContext(Dispatchers.IO) { app.api.fetchVersionStatus(server) } }
             busy = false
             res.onSuccess { st ->
+                if (seq != updateCheckSeq) return@onSuccess
                 updateStatus = st
                 updateSnapshot = null
                 updateReady = false
                 downloadedApk = null
-                updateMessage = when {
-                    st.unsupported ->
-                        "当前版本 ${st.current} 已不再受支持，请升级到 ${st.latest.ifEmpty { st.min }}。"
-                    st.updateAvailable -> "发现新版本 ${st.latest}（当前 ${st.current}）。"
-                    st.latest.isEmpty() -> "未获取到版本信息（站点未配置 Android 版本，GitHub 也不可达）。"
-                    else -> "当前已是最新版本（${st.current}）。"
-                }
+                updateMessage = updateMessageFor(st)
+                saveUpdateNotice(st)
             }.onFailure { e ->
                 updateMessage = "检查更新失败：${e.message ?: "网络错误"}"
             }

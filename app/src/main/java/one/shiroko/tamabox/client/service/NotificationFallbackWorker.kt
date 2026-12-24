@@ -30,6 +30,10 @@ class NotificationFallbackWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as TamaBoxApplication
         if (!Prefs.backgroundListenerEnabled(applicationContext)) return Result.success()
+        // 前台服务存活时由 SSE/30s 轮询负责通知，Worker 不重复请求同一端点。
+        if (NotificationService.running || Prefs.notificationServiceRunning(applicationContext)) {
+            return Result.success()
+        }
         val key = app.profiles.active() ?: return Result.success()
         val profileKey = notificationProfileKey(key)
         val after = app.baselines.getLastId(profileKey)

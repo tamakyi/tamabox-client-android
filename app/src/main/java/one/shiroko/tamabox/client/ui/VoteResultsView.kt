@@ -11,8 +11,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,7 +34,7 @@ import org.json.JSONObject
  * 并对服务端未下发 percent 的表单选项按有效回答数补算百分比。
  */
 @Composable
-fun VoteResultsView(res: JSONObject) {
+fun VoteResultsView(c: AppController, res: JSONObject) {
     val results = res.optJSONObject("results")
     val total = res.optLong("total", 0)
     val vote = res.optJSONObject("vote")
@@ -156,23 +164,127 @@ fun VoteResultsView(res: JSONObject) {
             }
         }
 
-        val replies = res.optJSONObject("text_replies")
-        if (replies != null && replies.length() > 0) {
-            ResultSection("文本回答") {
-                val keys = replies.keys()
-                while (keys.hasNext()) {
-                    val label = keys.next()
-                    val list = replies.optJSONArray(label) ?: continue
-                    if (list.length() == 0) continue
-                    Text(label, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                    for (i in 0 until list.length()) {
-                        val r = list.optJSONObject(i) ?: continue
-                        Text(
-                            "• " + r.optString("text"),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
+        if (res.optBoolean("text_reply_paged", false)) {
+            ServerTextRepliesSection(c, res)
+        } else {
+            val replies = res.optJSONObject("text_replies")
+            if (replies != null && replies.length() > 0) {
+                LegacyTextRepliesSection(replies)
+            }
+        }
+    }
+}
+
+/**
+ * 文本回答走服务端分页（text_limit/text_offset/text_q），不再把全部回答一次塞进响应和 Compose 树。
+ */
+@Composable
+private fun ServerTextRepliesSection(c: AppController, res: JSONObject) {
+    val items = res.optJSONArray("text_reply_items") ?: JSONArray()
+    val total = res.optLong("text_reply_total", 0)
+    val hasMore = res.optBoolean("text_reply_has_more", false)
+    var query by remember(c.voteId) { mutableStateOf(c.voteReplyQuery) }
+    ResultSection("文本回答") {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("搜索文本回答") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            Button(onClick = { c.searchVoteReplies(query) }, enabled = !c.voteRepliesLoading) { Text("搜索") }
+        }
+        Text(
+            "共 $total 条" + if (c.voteReplyQuery.isNotBlank()) " · 关键词：${c.voteReplyQuery}" else "",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (items.length() == 0) {
+            if (!c.voteRepliesLoading) {
+                Text(
+                    if (c.voteReplyQuery.isNotBlank()) "没有匹配的文本回答" else "暂无文本回答",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            var previousField = ""
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                val field = item.optString("field")
+                if (field != previousField) {
+                    Text(field, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                    previousField = field
+                }
+                Text("• " + item.optString("text"), style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (c.voteRepliesLoading) {
+            LoadingBox("正在加载文本回答…")
+        } else if (hasMore) {
+            TextButton(onClick = { c.loadMoreVoteReplies() }, modifier = Modifier.fillMaxWidth()) {
+                Text("加载更多（剩余 ${(total - items.length()).coerceAtLeast(0)} 条）")
+            }
+        }
+    }
+}
+
+private data class TextReplyEntry(val label: String, val startsGroup: Boolean, val text: String)
+
+/**
+ * 文本回答按 20 条一页渐进渲染，并支持关键字过滤；即使服务端仍返回全量结果，
+ * 也不会一次性把所有长文本节点塞进 Compose 树。
+ */
+@Composable
+private fun LegacyTextRepliesSection(replies: JSONObject) {
+    val entries = remember(replies) {
+        buildList {
+            val keys = replies.keys()
+            while (keys.hasNext()) {
+                val label = keys.next()
+                val list = replies.optJSONArray(label) ?: continue
+                var first = true
+                for (i in 0 until list.length()) {
+                    val r = list.optJSONObject(i) ?: continue
+                    add(TextReplyEntry(label, first, r.optString("text")))
+                    first = false
+                }
+            }
+        }
+    }
+    var query by remember(replies) { mutableStateOf("") }
+    var visibleCount by remember(replies) { mutableStateOf(20) }
+    val filtered = remember(entries, query) {
+        val q = query.trim()
+        if (q.isEmpty()) entries else entries.filter { it.text.contains(q, ignoreCase = true) || it.label.contains(q, ignoreCase = true) }
+    }
+    LaunchedEffect(query) { visibleCount = 20 }
+    ResultSection("文本回答") {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("搜索文本回答") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            "共 ${entries.size} 条" + if (query.isNotBlank()) "，匹配 ${filtered.size} 条" else "",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (filtered.isEmpty()) {
+            Text("没有匹配的文本回答", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            filtered.take(visibleCount).forEach { entry ->
+                if (entry.startsGroup) {
+                    Text(entry.label, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                Text("• " + entry.text, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (filtered.size > visibleCount) {
+                TextButton(onClick = { visibleCount += 20 }, modifier = Modifier.fillMaxWidth()) {
+                    Text("加载更多（剩余 ${filtered.size - visibleCount} 条）")
                 }
             }
         }

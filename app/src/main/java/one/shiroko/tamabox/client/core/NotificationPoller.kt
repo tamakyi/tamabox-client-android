@@ -12,6 +12,7 @@ import okhttp3.Response
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import kotlin.random.Random
 
 interface PollerListener {
     /** 有新提问：弹通知并把基线推进到最新 ID。 */
@@ -27,7 +28,7 @@ fun notificationProfileKey(key: KeyFile): String =
 /**
  * 新提问通知轮询器（移植自桌面端 notifications.go）：
  * - 优先 SSE 长连接（GET /api/v1/client/notifications/stream，Bearer + Last-Event-ID）；
- * - SSE 不可用/断线时降级为轮询（POST /api/v1/client/notifications，10s 一次），
+ * - SSE 不可用/断线时降级为轮询（POST /api/v1/client/notifications，30s ±5s 抖动一次），
  *   同时按 2s→60s 指数退避重试 SSE；
  * - 首次连接只建基线不弹旧通知；基线持久化在 BaselineStore，重启后可补上进程死亡期间的新提问；
  * - 只有 KeyInvalidException（401）触发失效处理，网络错误/503 一律保留密钥。
@@ -37,7 +38,8 @@ class NotificationPoller(
     private val baselines: BaselineStore,
     private val listener: PollerListener,
     private val activeProfile: () -> KeyFile?,
-    private val pollIntervalMs: Long = 10_000L,
+    private val pollIntervalMs: Long = 30_000L,
+    private val pollJitterMs: Long = 5_000L,
     private val reconnectBaseMs: Long = 2_000L,
     private val reconnectMaxMs: Long = 60_000L,
 ) {
@@ -112,12 +114,13 @@ class NotificationPoller(
                                 parseSseSummary(data)?.let { handleSummary(key, profileKey, it) }
                             }
                         }
-                        line.startsWith(":") -> Unit // 心跳注释
+                        line.startsWith(":") -> {
+                            // 心跳注释（约 25s 一次）时检查站点是否被切换，避免每行都复制全部站点配置。
+                            val cur = activeProfile()
+                            if (cur == null || notificationProfileKey(cur) != profileKey) break
+                        }
                         line.startsWith("data:") -> dataLines.add(line.removePrefix("data:").trim())
                     }
-                    // 用户切换站点时主动断开当前 SSE，回到主循环重连新站点。
-                    val cur = activeProfile()
-                    if (cur == null || notificationProfileKey(cur) != profileKey) break
                 }
             }
         } finally {
@@ -147,7 +150,8 @@ class NotificationPoller(
             } catch (e: Exception) {
                 // 网络抖动：保持轮询，下一周期再试。
             }
-            delay(pollIntervalMs)
+            val jitter = if (pollJitterMs > 0) Random.nextLong(-pollJitterMs, pollJitterMs + 1) else 0L
+            delay((pollIntervalMs + jitter).coerceAtLeast(1_000L))
         }
         return false
     }

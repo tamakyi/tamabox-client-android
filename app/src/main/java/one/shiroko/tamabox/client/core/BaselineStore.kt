@@ -32,6 +32,7 @@ object Prefs {
     private const val KEY_PRIVACY_LOCK_SCREEN = "privacy_lock_screen"
     private const val KEY_APP_LOCK = "app_lock_enabled"
     private const val KEY_BLOCK_SCREENSHOTS = "block_screenshots"
+    private const val KEY_NOTIFICATION_SERVICE_RUNNING = "notification_service_running"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -67,6 +68,14 @@ object Prefs {
         prefs(context).edit().putBoolean(KEY_BLOCK_SCREENSHOTS, enabled).apply()
     }
 
+    /** 通知前台服务是否存活（供兜底 Worker 与服务互斥；新进程启动时复位）。 */
+    fun notificationServiceRunning(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_NOTIFICATION_SERVICE_RUNNING, false)
+
+    fun setNotificationServiceRunning(context: Context, running: Boolean) {
+        prefs(context).edit().putBoolean(KEY_NOTIFICATION_SERVICE_RUNNING, running).apply()
+    }
+
     fun updateNoticeState(context: Context): String = prefs(context).getString("update_notice_state", "") ?: ""
 
     fun setUpdateNoticeState(context: Context, state: String) {
@@ -75,18 +84,32 @@ object Prefs {
 
     // ── 回答 / 私聊草稿（按站点与题目/会话隔离，本地明文保存以便异常退出后恢复） ──
     private const val KEY_DRAFT_PREFIX = "draft_"
+    private const val DRAFT_PREFS_NAME = "tamabox_drafts"
 
-    fun draft(context: Context, key: String): String =
-        prefs(context).getString(KEY_DRAFT_PREFIX + key, "") ?: ""
+    private fun draftPrefs(context: Context) =
+        context.applicationContext.getSharedPreferences(DRAFT_PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun draft(context: Context, key: String): String {
+        val name = KEY_DRAFT_PREFIX + key
+        // 兼容旧版把草稿写在主 prefs 里的数据，读到后顺手迁移到独立文件。
+        draftPrefs(context).getString(name, null)?.let { return it }
+        val legacy = prefs(context).getString(name, null) ?: return ""
+        draftPrefs(context).edit().putString(name, legacy).apply()
+        prefs(context).edit().remove(name).apply()
+        return legacy
+    }
 
     fun setDraft(context: Context, key: String, text: String) {
-        val editor = prefs(context).edit()
-        if (text.isEmpty()) editor.remove(KEY_DRAFT_PREFIX + key)
-        else editor.putString(KEY_DRAFT_PREFIX + key, text.take(20_000))
+        val name = KEY_DRAFT_PREFIX + key
+        val editor = draftPrefs(context).edit()
+        if (text.isEmpty()) editor.remove(name)
+        else editor.putString(name, text.take(20_000))
         editor.apply()
     }
 
     fun clearDraft(context: Context, key: String) {
-        prefs(context).edit().remove(KEY_DRAFT_PREFIX + key).apply()
+        val name = KEY_DRAFT_PREFIX + key
+        draftPrefs(context).edit().remove(name).apply()
+        prefs(context).edit().remove(name).apply()
     }
 }

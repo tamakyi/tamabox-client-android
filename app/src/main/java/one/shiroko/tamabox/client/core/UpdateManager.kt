@@ -65,11 +65,13 @@ internal fun verifySha256(expected: String?, actualHex: String): ChecksumVerdict
 class UpdateManager(
     private val context: Context,
     private val api: ApiClient,
+    sharedHttp: OkHttpClient? = null,
 ) {
-    private val http = OkHttpClient.Builder()
+    private val http = (sharedHttp ?: OkHttpClient.Builder().build()).newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
         .build()
 
     private val updatesDir: File

@@ -26,12 +26,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +53,7 @@ import one.shiroko.tamabox.client.core.ExploreVote
 import one.shiroko.tamabox.client.core.InsightWindow
 import one.shiroko.tamabox.client.core.Insights
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExploreScreen(c: AppController) {
     var query by rememberSaveable { mutableStateOf(c.exploreQuery) }
@@ -70,6 +73,11 @@ fun ExploreScreen(c: AppController) {
             LoadingBox("正在加载探索页…")
             return@Column
         }
+        PullToRefreshBox(
+            isRefreshing = c.exploreLoading,
+            onRefresh = { c.loadExplore() },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 18.dp),
@@ -185,6 +193,7 @@ fun ExploreScreen(c: AppController) {
             }
             item { Spacer(Modifier.height(10.dp)) }
         }
+        }
     }
 }
 
@@ -200,7 +209,10 @@ private fun ExploreUserCard(c: AppController, server: String, user: ExploreUser)
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (user.avatar.isNotBlank()) {
-                NetworkImage(resolveUrl(server, user.avatar), "${user.name} 的头像", Modifier.size(46.dp), shape = CircleShape)
+                NetworkImage(
+                    resolveUrl(server, user.avatar), "${user.name} 的头像", Modifier.size(46.dp),
+                    shape = CircleShape, targetDp = 46,
+                )
             } else {
                 Box(
                     modifier = Modifier.size(46.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
@@ -277,7 +289,11 @@ fun InsightsScreen(c: AppController) {
         }
         if (data == null) {
             Column(Modifier.padding(16.dp)) {
-                MessageCard(c.insightsError.ifBlank { "暂无洞察数据" }, isError = true, onRetry = { c.loadInsights() })
+                if (c.insightsError.isNotBlank()) {
+                    MessageCard(c.insightsError, isError = true, onRetry = { c.loadInsights() })
+                } else {
+                    EmptyHint("暂无洞察数据")
+                }
             }
             return@Column
         }

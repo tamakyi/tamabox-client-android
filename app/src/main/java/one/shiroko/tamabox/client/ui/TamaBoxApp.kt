@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -33,6 +34,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -48,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -97,6 +101,9 @@ fun TamaBoxApp(controller: AppController) {
         else if (s is Screen.QrScanner) controller.closeQrScanner()
         else controller.goBack()
     }
+    CompositionLocalProvider(
+        LocalExternalLinkHandler provides { url -> controller.openExternal(Uri.parse(url)) },
+    ) {
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         // 统一避让系统栏与挖孔（Android 15+ 强制 edge-to-edge）；键盘由 adjustResize 处理。
         Box(
@@ -123,7 +130,9 @@ fun TamaBoxApp(controller: AppController) {
             if (controller.locked) {
                 LockScreen(controller)
             }
+            if (!controller.locked) ImageViewerHost()
         }
+    }
     }
 }
 
@@ -148,10 +157,23 @@ private fun MainScaffold(c: AppController) {
                     tonalElevation = 0.dp,
                 ) {
                     for ((index, icon, label) in items) {
+                        val badgeCount = if (index == TAB_QUESTIONS) c.questionStats?.unread ?: 0L else 0L
+                        val showUpdateBadge = index == TAB_ME && c.updateStatus?.updateAvailable == true
                         NavigationBarItem(
                             selected = c.tab == index,
                             onClick = { c.selectTab(index) },
-                            icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(23.dp)) },
+                            icon = {
+                                BadgedBox(badge = {
+                                    when {
+                                        badgeCount > 0 -> Badge {
+                                            Text(if (badgeCount > 99) "99+" else badgeCount.toString(), style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        showUpdateBadge -> Badge { Text("新", style = MaterialTheme.typography.labelSmall) }
+                                    }
+                                }) {
+                                    Icon(icon, contentDescription = label, modifier = Modifier.size(23.dp))
+                                }
+                            },
                             label = { Text(label, style = MaterialTheme.typography.labelSmall) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.primary,
@@ -278,7 +300,7 @@ private fun ShareAskScreen(c: AppController, s: Screen.ShareAsk) {
             Button(
                 onClick = { c.confirmShareAsk() },
                 enabled = !c.busy && c.shareTargetId.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth().height(50.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
             ) { Text(if (c.busy) "正在准备…" else "复制内容并打开发问页") }
             OutlinedButton(onClick = { c.cancelShareAsk() }, modifier = Modifier.fillMaxWidth()) { Text("取消") }
             Spacer(Modifier.height(16.dp))
@@ -301,7 +323,7 @@ private fun OnboardingScreen(c: AppController) {
                 modifier = Modifier.size(58.dp).clip(RoundedCornerShape(18.dp)).background(MaterialTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(AppIcons.Question, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp))
+                AppLogo(Modifier.size(58.dp))
             }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("狼的提问箱", style = MaterialTheme.typography.headlineMedium)
@@ -329,11 +351,11 @@ private fun OnboardingScreen(c: AppController) {
             Button(
                 onClick = { c.openScan(server) },
                 enabled = !c.busy,
-                modifier = Modifier.fillMaxWidth().height(50.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
             ) { Text("扫码授权登录") }
             OutlinedButton(
                 onClick = { c.pickKeyFile() },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) { Text("导入 .tbkey 密钥文件") }
             TextButton(onClick = { c.openQrScanner() }, modifier = Modifier.fillMaxWidth()) {
                 Text("扫码打开提问箱")

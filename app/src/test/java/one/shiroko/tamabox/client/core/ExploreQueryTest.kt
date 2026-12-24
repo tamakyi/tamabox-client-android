@@ -23,4 +23,11 @@ class ExploreQueryTest {
         assertEquals("3", third["page"])
         assertEquals("oldest", third["sort"])
     }
+
+    @Test
+    fun includesAggregateSelectorOnlyWhenProvided() {
+        assertNull(buildExploreQuery("", "latest", 1)["include"])
+        assertEquals("users", buildExploreQuery("", "latest", 2, "users")["include"])
+        assertEquals("2", buildExploreQuery("", "latest", 2, "users")["page"])
+    }
 }

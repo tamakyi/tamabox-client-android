@@ -216,6 +216,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        controller.setAppInForeground(true)
         if (backgroundAt > 0L) {
             val away = SystemClock.elapsedRealtime() - backgroundAt
             backgroundAt = 0L
@@ -225,6 +226,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        controller.setAppInForeground(false)
         if (!isChangingConfigurations) backgroundAt = SystemClock.elapsedRealtime()
     }
 

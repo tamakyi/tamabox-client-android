@@ -1,15 +1,25 @@
 package one.shiroko.tamabox.client.core
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.io.OutputStream
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.random.Random
 
 // ───────────────────────── JSON 解析小工具 ─────────────────────────
 
@@ -178,6 +188,8 @@ data class ConversationDetail(
     val chatMessageLimit: Int,
     val createdAt: String,
     val messages: List<ChatMessage>,
+    val hasMore: Boolean = false,
+    val nextCursor: String = "",
 )
 
 data class ChatSendResult(
@@ -493,11 +505,17 @@ data class UploadImage(
 )
 
 /** 探索公开接口的查询参数（与 Windows 客户端 explore_api.go 对齐）。 */
-internal fun buildExploreQuery(queryText: String, sort: String, page: Int): Map<String, String?> =
+internal fun buildExploreQuery(
+    queryText: String,
+    sort: String,
+    page: Int,
+    include: String? = null,
+): Map<String, String?> =
     linkedMapOf(
         "q" to queryText.trim().ifBlank { null },
         "sort" to sort.takeIf { it == "oldest" || it == "latest" },
         "page" to page.takeIf { it > 1 }?.toString(),
+        "include" to include?.trim()?.ifBlank { null },
     )
 
 // ───────────────────────── API 客户端 ─────────────────────────
@@ -507,14 +525,69 @@ internal fun buildExploreQuery(queryText: String, sort: String, page: Int): Map<
  * explore_api.go / insights_api.go 对齐：全部用设备密钥 Bearer 鉴权，不依赖 Cookie、
  * Session 或 CSRF，也不加载任何网页。
  */
-class ClientApi(private val userAgent: String) {
-    private val http: OkHttpClient = OkHttpClient.Builder()
+class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null) {
+    private val base: OkHttpClient = sharedHttp ?: OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private fun send(
+    // JSON 请求有总超时上限；上传单独放宽。三者通过 newBuilder() 派生，共享连接池与调度器。
+    private val http: OkHttpClient = base.newBuilder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+    private val uploadHttp: OkHttpClient = base.newBuilder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
+        .build()
+    private val streamHttp: OkHttpClient = base.newBuilder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(120, TimeUnit.SECONDS)
+        .build()
+
+    private class RawResponse(val code: Int, val body: ByteArray)
+
+    /**
+     * 用 OkHttp 的 enqueue 执行请求，协程取消时会真正 call.cancel() 中断网络与响应读取；
+     * 阻塞 execute() 无法被协程取消，快速切换筛选时旧响应仍会下载并解析完整 JSON。
+     */
+    private suspend fun execute(client: OkHttpClient, request: Request): RawResponse =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    if (call.isCanceled()) cont.cancel() else cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            val limit = if (resp.code in 200..299) 16L * 1024 * 1024 else 256L * 1024
+                            val raw = try {
+                                readLimited(resp.body, limit)
+                            } catch (e: ApiException) {
+                                throw e
+                            } catch (e: IOException) {
+                                throw ApiException("读取站点响应失败")
+                            }
+                            if (cont.isActive) cont.resume(RawResponse(resp.code, raw))
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(t)
+                    }
+                }
+            })
+        }
+
+    private suspend fun send(
         server: String,
         token: String,
         method: String,
@@ -540,30 +613,41 @@ class ClientApi(private val userAgent: String) {
             else -> null
         }
         reqBuilder.method(method, body)
-        val resp = try {
-            http.newCall(reqBuilder.build()).execute()
-        } catch (e: IOException) {
-            throw ApiException("网络不可用或站点无法访问")
-        }
-        resp.use {
-            if (it.code == 401) throw KeyInvalidException("客户端密钥无效或已过期")
-            val limit = if (it.code in 200..299) 16L * 1024 * 1024 else 256L * 1024
+        val request = reqBuilder.build()
+        val client = if (multipart != null) uploadHttp else http
+        // 仅幂等 GET 在网络异常 / 5xx 时自动重试一次；写操作绝不自动重放。
+        val maxAttempts = if (method == "GET") 2 else 1
+        var attempt = 0
+        while (true) {
             val raw = try {
-                readLimited(it.body, limit)
-            } catch (e: ApiException) {
+                execute(client, request)
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                throw ApiException("读取站点响应失败")
+                // 超时不重试：单次请求已有 20s 总超时，避免 GET 超时后把首屏最坏等待翻倍。
+                val timedOut = e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
+                if (attempt + 1 < maxAttempts && !timedOut) {
+                    attempt++
+                    delay(300L + Random.nextLong(0L, 150L))
+                    continue
+                }
+                throw ApiException("网络不可用或站点无法访问")
             }
-            if (it.code !in 200..299) {
-                val text = raw.toString(Charsets.UTF_8)
+            if (raw.code == 401) throw KeyInvalidException("客户端密钥无效或已过期")
+            if (raw.code !in 200..299) {
+                if (raw.code in 500..599 && attempt + 1 < maxAttempts) {
+                    attempt++
+                    delay(300L + Random.nextLong(0L, 150L))
+                    continue
+                }
+                val text = raw.body.toString(Charsets.UTF_8)
                 val message = runCatching {
                     val o = JSONObject(text)
                     o.optText("error").ifBlank { o.optText("message") }
                 }.getOrDefault("")
-                throw ApiException(message.ifBlank { "站点返回 HTTP ${it.code}" })
+                throw ApiException(message.ifBlank { "站点返回 HTTP ${raw.code}" })
             }
-            return raw
+            return raw.body
         }
     }
 
@@ -594,10 +678,10 @@ class ClientApi(private val userAgent: String) {
         }
     }
 
-    private fun getJson(server: String, token: String, path: String, query: Map<String, String?> = emptyMap()): JSONObject =
+    private suspend fun getJson(server: String, token: String, path: String, query: Map<String, String?> = emptyMap()): JSONObject =
         jsonOf(send(server, token, "GET", path, query))
 
-    private fun postJson(server: String, token: String, path: String, payload: JSONObject? = null): JSONObject =
+    private suspend fun postJson(server: String, token: String, path: String, payload: JSONObject? = null): JSONObject =
         jsonOf(send(server, token, "POST", path, json = payload, multipart = null))
 
     private fun multipart(parts: Map<String, String>, image: UploadImage?): MultipartBody {
@@ -618,7 +702,7 @@ class ClientApi(private val userAgent: String) {
 
     // ── profile ──
 
-    fun profile(server: String, token: String): ClientProfile {
+    suspend fun profile(server: String, token: String): ClientProfile {
         val o = getJson(server, token, "/api/v1/client/profile")
         val u = o.optJSONObject("user") ?: JSONObject()
         val features = LinkedHashMap<String, FeatureState>()
@@ -680,7 +764,7 @@ class ClientApi(private val userAgent: String) {
         nextUnreadId = o.optLong("next_unread_id"),
     )
 
-    fun listQuestions(server: String, token: String, f: QuestionListFilter): QuestionPage {
+    suspend fun listQuestions(server: String, token: String, f: QuestionListFilter): QuestionPage {
         val q = linkedMapOf<String, String?>(
             "status" to f.status.ifBlank { null },
             "type" to f.type.ifBlank { null },
@@ -690,6 +774,10 @@ class ClientApi(private val userAgent: String) {
             "q" to f.query.trim().ifBlank { null },
             "cursor" to f.cursor.ifBlank { null },
             "limit" to f.limit.takeIf { it > 0 }?.toString(),
+            // 列表只显示摘要，截断 content 避免长文翻页时下载全文。
+            "excerpt_len" to "120",
+            // 翻页不重复执行统计 COUNT；首屏与刷新仍带 stats 供角标/概览。
+            "with_stats" to if (f.cursor.isNotBlank()) "0" else null,
         )
         val o = getJson(server, token, "/api/v1/client/questions", q)
         val stats = o.optJSONObject("stats")?.let {
@@ -708,10 +796,10 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun getQuestion(server: String, token: String, id: Long): QuestionDetail =
+    suspend fun getQuestion(server: String, token: String, id: Long): QuestionDetail =
         parseQuestionDetail(getJson(server, token, "/api/v1/client/questions/$id"))
 
-    fun answerQuestion(server: String, token: String, id: Long, answer: String, image: UploadImage?): Pair<String, QuestionDetail> {
+    suspend fun answerQuestion(server: String, token: String, id: Long, answer: String, image: UploadImage?): Pair<String, QuestionDetail> {
         val path = "/api/v1/client/questions/$id/answer"
         val raw = if (image != null) {
             send(server, token, "POST", path, multipart = multipart(mapOf("answer" to answer), image))
@@ -722,7 +810,7 @@ class ClientApi(private val userAgent: String) {
         return o.optText("message") to parseQuestionDetail(o.optJSONObject("question") ?: JSONObject())
     }
 
-    fun answerFollowUp(server: String, token: String, questionId: Long, followUpId: Long, answer: String): Pair<String, QuestionDetail> {
+    suspend fun answerFollowUp(server: String, token: String, questionId: Long, followUpId: Long, answer: String): Pair<String, QuestionDetail> {
         val o = postJson(
             server, token, "/api/v1/client/questions/$questionId/follow-ups/$followUpId/answer",
             JSONObject().put("answer", answer),
@@ -730,7 +818,7 @@ class ClientApi(private val userAgent: String) {
         return o.optText("message") to parseQuestionDetail(o.optJSONObject("question") ?: JSONObject())
     }
 
-    private fun action(server: String, token: String, path: String, payload: JSONObject? = null): ActionResult {
+    private suspend fun action(server: String, token: String, path: String, payload: JSONObject? = null): ActionResult {
         val o = postJson(server, token, path, payload)
         return ActionResult(
             ok = o.optBoolean("ok", true),
@@ -741,13 +829,13 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun questionSetRead(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/read")
-    fun questionSetUnread(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/unread")
-    fun questionTogglePin(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/pin")
-    fun questionNextUnread(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/next-unread")
-    fun questionSetPrivate(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/private")
-    fun questionSetPublic(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/public")
-    fun questionDelete(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/delete")
+    suspend fun questionSetRead(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/read")
+    suspend fun questionSetUnread(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/unread")
+    suspend fun questionTogglePin(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/pin")
+    suspend fun questionNextUnread(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/next-unread")
+    suspend fun questionSetPrivate(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/private")
+    suspend fun questionSetPublic(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/public")
+    suspend fun questionDelete(server: String, token: String, id: Long) = action(server, token, "/api/v1/client/questions/$id/delete")
 
     // ── chats ──
 
@@ -766,7 +854,7 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun listChats(server: String, token: String, cursor: String = "", limit: Int = 30): ConversationPage {
+    suspend fun listChats(server: String, token: String, cursor: String = "", limit: Int = 30): ConversationPage {
         val o = getJson(
             server, token, "/api/v1/client/chats",
             mapOf("cursor" to cursor.ifBlank { null }, "limit" to limit.takeIf { it > 0 }?.toString()),
@@ -777,8 +865,20 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun getChat(server: String, token: String, chatToken: String): ConversationDetail {
-        val o = getJson(server, token, "/api/v1/client/chats/${encodeSegment(chatToken)}")
+    suspend fun getChat(
+        server: String,
+        token: String,
+        chatToken: String,
+        limit: Int = 30,
+        beforeId: Long? = null,
+    ): ConversationDetail {
+        val o = getJson(
+            server, token, "/api/v1/client/chats/${encodeSegment(chatToken)}",
+            linkedMapOf(
+                "limit" to limit.takeIf { it > 0 }?.toString(),
+                "before_id" to beforeId?.takeIf { it > 0 }?.toString(),
+            ),
+        )
         return ConversationDetail(
             ok = o.optBoolean("ok", true), token = o.optText("token"),
             messageCount = o.optInt("message_count"), maxMessages = o.optInt("max_messages"),
@@ -786,10 +886,12 @@ class ClientApi(private val userAgent: String) {
             chatEnabled = o.optBoolean("chat_enabled", true), canSend = o.optBoolean("can_send"),
             chatMessageLimit = o.optInt("chat_message_limit"), createdAt = o.optText("created_at"),
             messages = o.arr("messages").mapObjects(::parseChatMessage),
+            hasMore = o.optBoolean("has_more"),
+            nextCursor = o.optText("next_cursor"),
         )
     }
 
-    fun sendChatMessage(server: String, token: String, chatToken: String, content: String, image: UploadImage?): ChatSendResult {
+    suspend fun sendChatMessage(server: String, token: String, chatToken: String, content: String, image: UploadImage?): ChatSendResult {
         val path = "/api/v1/client/chats/${encodeSegment(chatToken)}/messages"
         val raw = if (image != null) {
             send(server, token, "POST", path, multipart = multipart(mapOf("content" to content), image))
@@ -807,12 +909,12 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun toggleChatBlock(server: String, token: String, chatToken: String): Boolean {
+    suspend fun toggleChatBlock(server: String, token: String, chatToken: String): Boolean {
         val o = postJson(server, token, "/api/v1/client/chats/${encodeSegment(chatToken)}/block")
         return o.optBoolean("is_blocked")
     }
 
-    fun deleteChat(server: String, token: String, chatToken: String) {
+    suspend fun deleteChat(server: String, token: String, chatToken: String) {
         action(server, token, "/api/v1/client/chats/${encodeSegment(chatToken)}/delete")
     }
 
@@ -847,7 +949,7 @@ class ClientApi(private val userAgent: String) {
         maxCustomLen = o.optInt("max_custom_len"),
     )
 
-    fun listVotes(server: String, token: String, status: String = "", cursor: String = "", limit: Int = 30): VoteListPage {
+    suspend fun listVotes(server: String, token: String, status: String = "", cursor: String = "", limit: Int = 30): VoteListPage {
         val o = getJson(
             server, token, "/api/v1/client/votes",
             mapOf("status" to status.ifBlank { null }, "cursor" to cursor.ifBlank { null }, "limit" to limit.takeIf { it > 0 }?.toString()),
@@ -858,32 +960,102 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun getVote(server: String, token: String, id: Long): VoteDetail =
+    suspend fun getVote(server: String, token: String, id: Long): VoteDetail =
         parseVoteDetail(getJson(server, token, "/api/v1/client/votes/$id"))
 
-    fun createVote(server: String, token: String, payload: JSONObject): VoteDetail =
+    suspend fun createVote(server: String, token: String, payload: JSONObject): VoteDetail =
         parseVoteDetail(postJson(server, token, "/api/v1/client/votes", payload))
 
-    fun updateVote(server: String, token: String, id: Long, payload: JSONObject): VoteDetail =
+    suspend fun updateVote(server: String, token: String, id: Long, payload: JSONObject): VoteDetail =
         parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id", payload))
 
-    fun publishVote(server: String, token: String, id: Long): VoteDetail =
+    suspend fun publishVote(server: String, token: String, id: Long): VoteDetail =
         parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id/publish"))
 
-    fun closeVote(server: String, token: String, id: Long): VoteDetail =
+    suspend fun closeVote(server: String, token: String, id: Long): VoteDetail =
         parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id/close"))
 
-    fun deleteVote(server: String, token: String, id: Long) {
+    suspend fun deleteVote(server: String, token: String, id: Long) {
         action(server, token, "/api/v1/client/votes/$id/delete")
     }
 
-    fun voteResults(server: String, token: String, id: Long): JSONObject =
-        getJson(server, token, "/api/v1/client/votes/$id/results")
+    suspend fun voteResults(
+        server: String,
+        token: String,
+        id: Long,
+        textLimit: Int? = null,
+        textOffset: Int = 0,
+        textQuery: String? = null,
+    ): JSONObject = getJson(
+        server, token, "/api/v1/client/votes/$id/results",
+        linkedMapOf(
+            "text_limit" to textLimit?.takeIf { it > 0 }?.toString(),
+            "text_offset" to textOffset.takeIf { it > 0 }?.toString(),
+            "text_q" to textQuery?.trim()?.ifBlank { null },
+        ),
+    )
 
-    fun exportVoteCsv(server: String, token: String, id: Long): ByteArray {
-        val raw = send(server, token, "GET", "/api/v1/client/votes/$id/export", accept = "text/csv")
-        if (raw.isEmpty()) throw ApiException("导出的 CSV 为空")
-        return raw
+    /**
+     * 把 /votes/{id}/export 的响应流式写入 out，不在内存里缓冲整份 CSV。
+     */
+    suspend fun exportVoteCsvTo(server: String, token: String, id: Long, out: OutputStream) {
+        val url = (server.trim().trimEnd('/') + "/api/v1/client/votes/$id/export").toHttpUrlOrNull()
+            ?: throw ApiException("站点地址无效")
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Accept", "text/csv")
+            .header("Authorization", "Bearer ${token.trim()}")
+            .get()
+            .build()
+        val call = streamHttp.newCall(request)
+        suspendCancellableCoroutine<Unit> { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    if (call.isCanceled()) cont.cancel()
+                    else cont.resumeWithException(ApiException("网络不可用或站点无法访问"))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            if (resp.code == 401) throw KeyInvalidException("客户端密钥无效或已过期")
+                            if (resp.code !in 200..299) {
+                                val text = try {
+                                    readLimited(resp.body, 256L * 1024).toString(Charsets.UTF_8)
+                                } catch (e: Exception) {
+                                    ""
+                                }
+                                val message = runCatching {
+                                    val o = JSONObject(text)
+                                    o.optText("error").ifBlank { o.optText("message") }
+                                }.getOrDefault("")
+                                throw ApiException(message.ifBlank { "站点返回 HTTP ${resp.code}" })
+                            }
+                            val input = resp.body?.byteStream() ?: throw ApiException("导出的 CSV 为空")
+                            var total = 0L
+                            input.use { stream ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    val n = stream.read(buf)
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > 256L * 1024 * 1024) throw ApiException("导出的 CSV 过大")
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                            out.flush()
+                            if (total == 0L) throw ApiException("导出的 CSV 为空")
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(t)
+                    }
+                }
+            })
+        }
     }
 
     // ── settings ──
@@ -954,64 +1126,53 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun getSettings(server: String, token: String): ClientSettings =
+    suspend fun getSettings(server: String, token: String): ClientSettings =
         parseSettings(getJson(server, token, "/api/v1/client/settings"))
 
-    fun updateProfile(server: String, token: String, payload: JSONObject) {
+    suspend fun updateProfile(server: String, token: String, payload: JSONObject): JSONObject =
         postJson(server, token, "/api/v1/client/settings/profile", payload)
-    }
 
-    fun changePassword(server: String, token: String, oldPassword: String, newPassword: String, code: String) {
+    suspend fun changePassword(server: String, token: String, oldPassword: String, newPassword: String, code: String) {
         postJson(server, token, "/api/v1/client/settings/password", JSONObject().apply {
             put("old_password", oldPassword); put("new_password", newPassword); put("code", code)
         })
     }
 
-    fun updateTheme(server: String, token: String, slug: String) {
+    suspend fun updateTheme(server: String, token: String, slug: String): JSONObject =
         postJson(server, token, "/api/v1/client/settings/theme", JSONObject().put("theme", slug))
-    }
 
-    fun updateChatSettings(server: String, token: String, maxMessages: Int, dailyLimit: Int) {
+    suspend fun updateChatSettings(server: String, token: String, maxMessages: Int, dailyLimit: Int): JSONObject =
         postJson(server, token, "/api/v1/client/settings/chat", JSONObject().apply {
             put("chat_max_messages", maxMessages); put("chat_daily_limit", dailyLimit)
         })
-    }
 
-    fun updateFeature(server: String, token: String, payload: JSONObject) {
+    suspend fun updateFeature(server: String, token: String, payload: JSONObject): JSONObject =
         postJson(server, token, "/api/v1/client/settings/features/update", payload)
-    }
 
-    fun resetFeatureQuota(server: String, token: String, feature: String) {
+    suspend fun resetFeatureQuota(server: String, token: String, feature: String): JSONObject =
         postJson(server, token, "/api/v1/client/settings/features/reset-quota", JSONObject().put("feature", feature))
-    }
 
-    fun updatePagePassword(server: String, token: String, password: String) {
+    suspend fun updatePagePassword(server: String, token: String, password: String): JSONObject =
         postJson(server, token, "/api/v1/client/settings/security/page-password", JSONObject().put("password", password))
-    }
 
-    fun updateAskPassword(server: String, token: String, password: String) {
+    suspend fun updateAskPassword(server: String, token: String, password: String): JSONObject =
         postJson(server, token, "/api/v1/client/settings/security/ask-password", JSONObject().put("password", password))
-    }
 
-    fun updateHarassment(server: String, token: String, registerOnly: Boolean) {
+    suspend fun updateHarassment(server: String, token: String, registerOnly: Boolean): JSONObject =
         postJson(server, token, "/api/v1/client/settings/security/harassment", JSONObject().put("register_only", registerOnly))
-    }
 
-    fun updateBlockWords(server: String, token: String, words: String) {
+    suspend fun updateBlockWords(server: String, token: String, words: String): JSONObject =
         postJson(server, token, "/api/v1/client/settings/security/block-words", JSONObject().put("block_words", words))
-    }
 
-    fun updateModerationStrictness(server: String, token: String, strictness: String) {
+    suspend fun updateModerationStrictness(server: String, token: String, strictness: String): JSONObject =
         postJson(server, token, "/api/v1/client/settings/security/moderation-strictness", JSONObject().put("strictness", strictness))
-    }
 
-    fun updateTags(server: String, token: String, tags: String, showInHome: Boolean) {
+    suspend fun updateTags(server: String, token: String, tags: String, showInHome: Boolean): JSONObject =
         postJson(server, token, "/api/v1/client/settings/tags", JSONObject().apply {
             put("tags", tags); put("show_in_home", showInHome)
         })
-    }
 
-    fun listClientKeys(server: String, token: String): ClientKeysPage {
+    suspend fun listClientKeys(server: String, token: String): ClientKeysPage {
         val o = getJson(server, token, "/api/v1/client/client-keys")
         val policy = o.optJSONObject("policy") ?: JSONObject()
         return ClientKeysPage(
@@ -1027,7 +1188,7 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun createClientKey(server: String, token: String, device: String, password: String, code: String): ClientKeyFile {
+    suspend fun createClientKey(server: String, token: String, device: String, password: String, code: String): ClientKeyFile {
         val o = postJson(server, token, "/api/v1/client/client-keys", JSONObject().apply {
             put("device", device); put("password", password); put("code", code)
         })
@@ -1037,36 +1198,36 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun revokeClientKey(server: String, token: String, id: Long) {
+    suspend fun revokeClientKey(server: String, token: String, id: Long) {
         postJson(server, token, "/api/v1/client/client-keys/$id/revoke")
     }
 
-    fun revokeAllClientKeys(server: String, token: String, password: String, code: String) {
+    suspend fun revokeAllClientKeys(server: String, token: String, password: String, code: String) {
         postJson(server, token, "/api/v1/client/client-keys/revoke-all", JSONObject().apply {
             put("password", password); put("code", code)
         })
     }
 
-    fun totpSetup(server: String, token: String, password: String, code: String): Pair<String, String> {
+    suspend fun totpSetup(server: String, token: String, password: String, code: String): Pair<String, String> {
         val o = postJson(server, token, "/api/v1/client/settings/totp/setup", JSONObject().apply {
             put("password", password); put("code", code)
         })
         return o.optText("secret") to o.optText("provisioning_uri")
     }
 
-    fun totpEnable(server: String, token: String, code: String): List<String> =
+    suspend fun totpEnable(server: String, token: String, code: String): List<String> =
         postJson(server, token, "/api/v1/client/settings/totp/enable", JSONObject().put("code", code))
             .arr("recovery_codes").toStringList()
 
-    fun totpDisable(server: String, token: String, code: String) {
+    suspend fun totpDisable(server: String, token: String, code: String) {
         postJson(server, token, "/api/v1/client/settings/totp/disable", JSONObject().put("code", code))
     }
 
-    fun totpRegenerateRecoveryCodes(server: String, token: String, code: String): List<String> =
+    suspend fun totpRegenerateRecoveryCodes(server: String, token: String, code: String): List<String> =
         postJson(server, token, "/api/v1/client/settings/totp/recovery-codes/regenerate", JSONObject().put("code", code))
             .arr("recovery_codes").toStringList()
 
-    fun deactivate(server: String, token: String, password: String, code: String) {
+    suspend fun deactivate(server: String, token: String, password: String, code: String) {
         postJson(server, token, "/api/v1/client/settings/deactivate", JSONObject().apply {
             put("password", password); put("code", code)
         })
@@ -1089,7 +1250,7 @@ class ClientApi(private val userAgent: String) {
         isToday = o.optBoolean("is_today"),
     )
 
-    fun insights(server: String, token: String): Insights {
+    suspend fun insights(server: String, token: String): Insights {
         val o = getJson(server, token, "/api/v1/client/insights")
         val f = o.optJSONObject("funnel")
         return Insights(
@@ -1117,7 +1278,7 @@ class ClientApi(private val userAgent: String) {
 
     // ── explore（公开 AJAX 接口，code/data/message 包装） ──
 
-    private fun exploreData(server: String, query: Map<String, String?>): Any {
+    private suspend fun exploreData(server: String, query: Map<String, String?>): Any {
         val raw = send(server, "", "GET", "/api/v1/explore", query)
         val env = jsonOf(raw)
         if (env.optInt("code", 0) != 0) {
@@ -1138,8 +1299,14 @@ class ClientApi(private val userAgent: String) {
         linkToken = o.optText("link_token"), url = o.optText("url"), createdAt = o.optText("created_at"),
     )
 
-    fun explore(server: String, queryText: String, sort: String, page: Int): ExploreData {
-        val data = exploreData(server, buildExploreQuery(queryText, sort, page)) as? JSONObject
+    suspend fun explore(
+        server: String,
+        queryText: String,
+        sort: String,
+        page: Int,
+        include: String? = null,
+    ): ExploreData {
+        val data = exploreData(server, buildExploreQuery(queryText, sort, page, include)) as? JSONObject
             ?: throw ApiException("站点返回的数据格式无效")
         return ExploreData(
             users = data.arr("users").mapObjects(::parseExploreUser),
@@ -1154,7 +1321,7 @@ class ClientApi(private val userAgent: String) {
         )
     }
 
-    fun exploreRandom(server: String): List<ExploreUser> {
+    suspend fun exploreRandom(server: String): List<ExploreUser> {
         val raw = send(server, "", "GET", "/api/v1/explore/random")
         val env = jsonOf(raw)
         if (env.optInt("code", 0) != 0) {

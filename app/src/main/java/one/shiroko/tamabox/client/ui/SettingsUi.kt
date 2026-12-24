@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -107,7 +108,8 @@ fun MeScreen(c: AppController, hubScrollState: ScrollState) {
 
     LaunchedEffect(Unit) {
         c.refreshSystemStatus()
-        if (!c.settingsLoaded) c.loadSettings()
+        // 首次切到「我的」时 selectTab 已经发起加载，避免重复请求；仅在尚未加载且非加载中时补发。
+        if (!c.settingsLoaded && !c.settingsLoading) c.loadSettings()
     }
     Column(Modifier.fillMaxSize()) {
         AppTopBar("我的") {
@@ -139,6 +141,7 @@ fun MeScreen(c: AppController, hubScrollState: ScrollState) {
                             "头像",
                             Modifier.size(56.dp),
                             shape = CircleShape,
+                            targetDp = 56,
                         )
                     } else {
                         Box(
@@ -157,12 +160,12 @@ fun MeScreen(c: AppController, hubScrollState: ScrollState) {
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { c.openInsights() }, modifier = Modifier.weight(1f).height(44.dp)) {
+                    Button(onClick = { c.openInsights() }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                         Icon(AppIcons.Poll, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.size(6.dp))
                         Text("数据洞察")
                     }
-                    OutlinedButton(onClick = { section = "profile" }, modifier = Modifier.weight(1f).height(44.dp)) {
+                    OutlinedButton(onClick = { section = "profile" }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                         Icon(AppIcons.Edit, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.size(6.dp))
                         Text("编辑资料")
@@ -191,7 +194,12 @@ fun MeScreen(c: AppController, hubScrollState: ScrollState) {
                 SettingDivider()
                 SettingRow(AppIcons.Question, "站点管理", "切换 / 删除站点、添加或重新登录") { c.openProfiles() }
                 SettingDivider()
-                SettingRow(AppIcons.Info, "关于与更新", "版本更新、站点地址、扫码打开提问箱") { section = "about" }
+                SettingRow(
+                    AppIcons.Info,
+                    "关于与更新",
+                    "版本更新、站点地址、扫码打开提问箱",
+                    badge = if (c.updateStatus?.updateAvailable == true) "发现新版本" else null,
+                ) { section = "about" }
             }
             Spacer(Modifier.height(18.dp))
         }
@@ -212,7 +220,13 @@ private fun SettingsGroupCard(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun SettingRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+private fun SettingRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    badge: String? = null,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier.fillMaxWidth().clickable { onClick() }.padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -228,6 +242,7 @@ private fun SettingRow(icon: ImageVector, title: String, subtitle: String, onCli
             Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
             Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
+        if (!badge.isNullOrBlank()) AccentTag(badge)
         Icon(AppIcons.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), modifier = Modifier.size(20.dp))
     }
 }
@@ -245,12 +260,13 @@ private fun subsectionModifier() = Modifier.fillMaxSize().verticalScroll(remembe
 
 @Composable
 private fun ProfileSettingsSection(c: AppController, s: ClientSettings) {
-    var name by remember(s) { mutableStateOf(s.user.name) }
-    var intro by remember(s) { mutableStateOf(s.profile.intro) }
-    var language by remember(s) { mutableStateOf(s.user.language.ifBlank { "zh-CN" }) }
-    var notifyEmail by remember(s) { mutableStateOf(s.user.notifyEmail) }
-    var telegram by remember(s) { mutableStateOf(s.user.telegramChatId) }
-    var theme by remember(s) { mutableStateOf(s.profile.theme) }
+    // 以站点为 key 而不是 settings 对象：保存任意字段后 patch settings 不会清空其他未保存输入。
+    var name by remember(c.activeId) { mutableStateOf(s.user.name) }
+    var intro by remember(c.activeId) { mutableStateOf(s.profile.intro) }
+    var language by remember(c.activeId) { mutableStateOf(s.user.language.ifBlank { "zh-CN" }) }
+    var notifyEmail by remember(c.activeId) { mutableStateOf(s.user.notifyEmail) }
+    var telegram by remember(c.activeId) { mutableStateOf(s.user.telegramChatId) }
+    var theme by remember(c.activeId) { mutableStateOf(s.profile.theme) }
     Column(
         modifier = subsectionModifier().padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -287,7 +303,7 @@ private fun ProfileSettingsSection(c: AppController, s: ClientSettings) {
         Button(
             onClick = { c.saveProfileDetails(name, intro, language, notifyEmail, telegram, theme) },
             enabled = !c.busy,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         ) { Text(if (c.busy) "保存中…" else "保存资料与主题") }
         Spacer(Modifier.height(16.dp))
     }
@@ -295,8 +311,8 @@ private fun ProfileSettingsSection(c: AppController, s: ClientSettings) {
 
 @Composable
 private fun ChatSettingsSection(c: AppController, s: ClientSettings) {
-    var maxMessages by remember(s) { mutableStateOf(s.user.chatMaxMessages.toString()) }
-    var dailyLimit by remember(s) { mutableStateOf(s.user.dailyMessageLimit.toString()) }
+    var maxMessages by remember(c.activeId) { mutableStateOf(s.user.chatMaxMessages.toString()) }
+    var dailyLimit by remember(c.activeId) { mutableStateOf(s.user.dailyMessageLimit.toString()) }
     Column(
         modifier = subsectionModifier().padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -324,7 +340,7 @@ private fun ChatSettingsSection(c: AppController, s: ClientSettings) {
         }
         Button(
             onClick = { c.saveChatSettings(maxMessages.toIntOrNull() ?: 0, dailyLimit.toIntOrNull() ?: 0) },
-            enabled = !c.busy, modifier = Modifier.fillMaxWidth().height(48.dp),
+            enabled = !c.busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         ) { Text("保存私聊设置") }
         Spacer(Modifier.height(16.dp))
     }
@@ -383,7 +399,7 @@ private fun FeatureSettingsSection(c: AppController, s: ClientSettings) {
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         s.features.values.sortedBy { it.key }.forEach { f ->
-            var quota by remember(f) { mutableStateOf(f.quotaLimit.toString()) }
+            var quota by remember(c.activeId, f.key) { mutableStateOf(f.quotaLimit.toString()) }
             TCard(contentPadding = PaddingValues(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -427,13 +443,13 @@ private fun FeatureSettingsSection(c: AppController, s: ClientSettings) {
 
 @Composable
 private fun SecuritySettingsSection(c: AppController, s: ClientSettings) {
-    var strictness by remember(s) { mutableStateOf(s.security.moderationStrictness.ifBlank { "standard" }) }
-    var harassment by remember(s) { mutableStateOf(s.security.harassmentRegisterOnly) }
-    var blockWords by remember(s) { mutableStateOf(s.security.blockWords) }
+    var strictness by remember(c.activeId) { mutableStateOf(s.security.moderationStrictness.ifBlank { "standard" }) }
+    var harassment by remember(c.activeId) { mutableStateOf(s.security.harassmentRegisterOnly) }
+    var blockWords by remember(c.activeId) { mutableStateOf(s.security.blockWords) }
     var pagePassword by remember { mutableStateOf("") }
     var askPassword by remember { mutableStateOf("") }
-    var tags by remember(s) { mutableStateOf(s.user.tags) }
-    var showInHome by remember(s) { mutableStateOf(s.user.showInHome) }
+    var tags by remember(c.activeId) { mutableStateOf(s.user.tags) }
+    var showInHome by remember(c.activeId) { mutableStateOf(s.user.showInHome) }
     Column(
         modifier = subsectionModifier().padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -703,7 +719,7 @@ private fun AccountSettingsSection(c: AppController) {
             Button(
                 onClick = { c.changePassword(oldPassword, newPassword, pwdCode) },
                 enabled = !c.busy && oldPassword.isNotEmpty() && newPassword.length >= 8,
-                modifier = Modifier.fillMaxWidth().height(46.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) { Text("修改密码") }
         }
         TCard {
@@ -809,8 +825,13 @@ private fun AboutSection(c: AppController) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         TCard {
-            SectionTitle("狼的提问箱 · Android 客户端")
-            Text("版本：${ClientInfo.versionName()}", style = MaterialTheme.typography.bodyMedium)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                AppLogo(Modifier.size(52.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("狼的提问箱 · Android 客户端", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("版本：${ClientInfo.versionName()}", style = MaterialTheme.typography.bodySmall)
+                }
+            }
             Text("数据通道：原生 JSON API 直连（/api/v1/client/），不加载 WebView 或静态网页资源。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         TCard {
@@ -899,7 +920,7 @@ fun SettingsScreen(c: AppController) {
                     }
                 }
             }
-            Button(onClick = { c.openOnboardingFromSettings() }, modifier = Modifier.fillMaxWidth().height(48.dp)) { Text("添加站点 / 重新登录") }
+            Button(onClick = { c.openOnboardingFromSettings() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("添加站点 / 重新登录") }
             OutlinedButton(onClick = { c.openActiveSite() }, modifier = Modifier.fillMaxWidth()) { Text("重新加载当前站点") }
             Spacer(Modifier.height(16.dp))
         }

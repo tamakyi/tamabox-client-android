@@ -4,10 +4,14 @@ import android.app.Application
 import android.os.Build
 import one.shiroko.tamabox.client.core.AndroidSecretCipher
 import one.shiroko.tamabox.client.core.ApiClient
+import one.shiroko.tamabox.client.core.AppHttp
 import one.shiroko.tamabox.client.core.ClientApi
+import one.shiroko.tamabox.client.core.Prefs
 import one.shiroko.tamabox.client.core.PrefsBaselineStore
 import one.shiroko.tamabox.client.core.ProfileManager
 import one.shiroko.tamabox.client.service.Notifications
+import one.shiroko.tamabox.client.ui.ImageStore
+import okhttp3.OkHttpClient
 import java.io.File
 
 /** 应用级单例：配置存储、网络客户端、通知基线。原生 API 模式不再加载网页/静态镜像。 */
@@ -18,14 +22,24 @@ class TamaBoxApplication : Application() {
         private set
     lateinit var clientApi: ClientApi
         private set
+    lateinit var http: OkHttpClient
+        private set
     lateinit var baselines: PrefsBaselineStore
         private set
 
     override fun onCreate() {
         super.onCreate()
+        // 进程若上次被系统直接回收，持久化的“前台服务存活”标记可能残留；新进程先复位。
+        Prefs.setNotificationServiceRunning(this, false)
         profiles = ProfileManager(File(filesDir, "client.key"), AndroidSecretCipher())
-        api = ApiClient(userAgent = ClientInfo.userAgent(), clientVersion = ClientInfo.versionName())
-        clientApi = ClientApi(ClientInfo.userAgent())
+        http = AppHttp.create(this, ClientInfo.userAgent())
+        ImageStore.configure(this, http, ClientInfo.userAgent())
+        api = ApiClient(
+            userAgent = ClientInfo.userAgent(),
+            clientVersion = ClientInfo.versionName(),
+            sharedHttp = http,
+        )
+        clientApi = ClientApi(ClientInfo.userAgent(), http)
         baselines = PrefsBaselineStore(this)
         Notifications.createChannels(this)
     }

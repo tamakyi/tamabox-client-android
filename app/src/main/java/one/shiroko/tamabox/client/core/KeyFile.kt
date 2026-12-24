@@ -2,6 +2,7 @@ package one.shiroko.tamabox.client.core
 
 import org.json.JSONObject
 import java.net.URI
+import one.shiroko.tamabox.client.BuildConfig
 
 /** 密钥文件解析/校验失败。消息与桌面端 main.go 保持一致，便于用户对照文档排查。 */
 class KeyFileException(message: String) : Exception(message)
@@ -91,7 +92,9 @@ object KeyFiles {
         }
         when (uri.scheme?.lowercase()) {
             "https" -> Unit
-            "http" -> if (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+            "http" -> if (host != "127.0.0.1" && host != "localhost" && host != "::1" &&
+                !(BuildConfig.DEBUG && host == "10.0.2.2")
+            ) {
                 throw KeyFileException("密钥文件中的 server 必须使用 https（仅本机回环地址允许 http）")
             }
             else -> throw KeyFileException("密钥文件中的 server 必须使用 https（仅本机回环地址允许 http）")
