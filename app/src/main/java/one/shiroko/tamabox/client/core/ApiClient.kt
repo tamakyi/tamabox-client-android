@@ -9,7 +9,12 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** 普通接口错误（非密钥失效）；调用方应保留本地密钥并提示重试。 */
-class ApiException(message: String) : IOException(message)
+class ApiException(
+    message: String,
+    val conflict: Boolean = false,
+    val conflictCode: String = "",
+    val currentRevision: String = "",
+) : IOException(message)
 
 /** 服务端明确判定密钥失效（401 / 重定向到 /reset-key/），只有它能触发清理本地密钥。 */
 class KeyInvalidException(message: String) : IOException(message)
@@ -324,11 +329,16 @@ class ApiClient(
         var minVersion = ""
         if (srv != null) {
             if (latest.isEmpty() || (srv.latestVersion.isNotEmpty() && compareVersions(srv.latestVersion, latest) > 0)) {
+                // 最新版本号来自站点时，下载/校验地址也必须成对来自站点；不能把站点
+                // 声称的更高版本号与 GitHub 旧版本的 APK/校验文件拼在一起提示更新。
                 latest = srv.latestVersion
+                downloadUrl = srv.downloadUrl
+                checksumUrl = srv.checksumUrl
+            } else if (gh == null) {
+                downloadUrl = srv.downloadUrl
+                checksumUrl = srv.checksumUrl
             }
             minVersion = srv.minVersion
-            if (downloadUrl.isEmpty()) downloadUrl = srv.downloadUrl
-            if (checksumUrl.isEmpty()) checksumUrl = srv.checksumUrl
         }
         return buildVersionStatus(
             VersionInfo(latestVersion = latest, minVersion = minVersion, downloadUrl = downloadUrl, checksumUrl = checksumUrl),
@@ -342,7 +352,8 @@ class ApiClient(
         updateAvailable = info.latestVersion.isNotEmpty() && compareVersions(clientVersion, info.latestVersion) < 0,
         unsupported = info.minVersion.isNotEmpty() && compareVersions(clientVersion, info.minVersion) < 0,
         downloadUrl = info.downloadUrl,
-        checksumUrl = info.checksumUrl,
+        // 只有本仓库 GitHub Release 的校验文件才算可信校验源；其他来源的哈希不作为自动更新信任根。
+        checksumUrl = info.checksumUrl.takeIf { isTrustedChecksumUrl(it) }.orEmpty(),
     )
 
     private fun parseSummary(body: String): NotificationSummary {

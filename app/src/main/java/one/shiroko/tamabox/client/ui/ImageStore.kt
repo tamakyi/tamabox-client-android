@@ -37,6 +37,9 @@ object ImageStore {
 
     @Volatile
     private var configured = false
+    /** 清理代次：清理开始后，旧代次仍在途的下载不得把图片重新写回磁盘。 */
+    @Volatile
+    private var generation = 0L
     private lateinit var diskDir: File
     private lateinit var http: OkHttpClient
 
@@ -53,6 +56,19 @@ object ImageStore {
             }
             .build()
         configured = true
+    }
+
+    /**
+     * 清空全部图片缓存（内存 + 磁盘）。图片 URL 不带 profileId，无法可靠按站点过滤，
+     * 删除站点/密钥失效时整体清空最安全；清理后下次按需重新下载。LruCache/ConcurrentHashMap 线程安全。
+     */
+    fun clearAll() {
+        generation += 1
+        memory.evictAll()
+        downloads.clear()
+        if (configured) {
+            runCatching { diskDir.listFiles()?.forEach { it.delete() } }
+        }
     }
 
     private fun bucketFor(targetPx: Int): Int {
@@ -143,9 +159,12 @@ object ImageStore {
         val existing = downloads.putIfAbsent(url, gate)
         if (existing != null) return existing.await()
         var result: ByteArray? = null
+        val startedGeneration = generation
         try {
             result = withContext(NonCancellable + Dispatchers.IO) { downloadSync(url) }
-            if (result != null) withContext(NonCancellable + Dispatchers.IO) { writeDisk(url, result!!) }
+            if (result != null && startedGeneration == generation) {
+                withContext(NonCancellable + Dispatchers.IO) { writeDisk(url, result!!) }
+            }
             return result
         } finally {
             gate.complete(result)
@@ -171,9 +190,10 @@ object ImageStore {
         val bucket = bucketFor(targetPx)
         val key = memoryKey(url, bucket)
         memory.get(key)?.let { return it }
+        val startedGeneration = generation
         val bytes = readDisk(url) ?: fetchBytes(url) ?: return null
         return withContext(Dispatchers.Default) {
-            decode(bytes, bucket)?.also { memory.put(key, it) }
+            decode(bytes, bucket)?.also { if (startedGeneration == generation) memory.put(key, it) }
         }
     }
 }

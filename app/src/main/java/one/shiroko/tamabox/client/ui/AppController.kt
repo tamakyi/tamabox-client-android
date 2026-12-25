@@ -37,6 +37,8 @@ import kotlinx.coroutines.withContext
 import one.shiroko.tamabox.client.ClientInfo
 import one.shiroko.tamabox.client.TamaBoxApplication
 import one.shiroko.tamabox.client.core.ApiException
+import one.shiroko.tamabox.client.core.BoxLinkTarget
+import one.shiroko.tamabox.client.core.boxDomainOfProfile
 import one.shiroko.tamabox.client.core.ChatMessage
 import one.shiroko.tamabox.client.core.ClientKeyFile
 import one.shiroko.tamabox.client.core.ClientKeyItem
@@ -47,16 +49,22 @@ import one.shiroko.tamabox.client.core.ConversationListItem
 import one.shiroko.tamabox.client.core.ExploreData
 import one.shiroko.tamabox.client.core.ExploreUser
 import one.shiroko.tamabox.client.core.ExportFiles
+import one.shiroko.tamabox.client.core.findVoteAcrossPages
 import one.shiroko.tamabox.client.core.Insights
+import one.shiroko.tamabox.client.core.isTrustedChecksumUrl
 import one.shiroko.tamabox.client.core.KeyFile
 import one.shiroko.tamabox.client.core.KeyFileException
 import one.shiroko.tamabox.client.core.KeyFiles
 import one.shiroko.tamabox.client.core.KeyInvalidException
 import one.shiroko.tamabox.client.core.Prefs
+import one.shiroko.tamabox.client.core.parseBoxLink
+import one.shiroko.tamabox.client.core.parseBoxLinkSegments
 import one.shiroko.tamabox.client.core.QuestionDetail
 import one.shiroko.tamabox.client.core.QuestionListItem
 import one.shiroko.tamabox.client.core.QuestionListFilter
 import one.shiroko.tamabox.client.core.QuestionStats
+import one.shiroko.tamabox.client.core.sameServerOrigin
+import one.shiroko.tamabox.client.core.selectProfileForLink
 import one.shiroko.tamabox.client.core.UpdateManager
 import one.shiroko.tamabox.client.core.UpdateSnapshot
 import one.shiroko.tamabox.client.core.UpdateSpec
@@ -80,6 +88,15 @@ const val TAB_VOTES = 2
 const val TAB_EXPLORE = 3
 const val TAB_ME = 4
 
+/** 全局并发编辑冲突提示：覆盖/加载最新/取消均由用户明确选择，不静默覆盖。 */
+data class EditConflictPrompt(
+    val title: String,
+    val message: String,
+    val onOverwrite: () -> Unit,
+    val onLoadLatest: () -> Unit,
+    val onCancel: () -> Unit = {},
+)
+
 sealed interface Screen {
     data object Onboarding : Screen
     data object Main : Screen
@@ -97,6 +114,9 @@ sealed interface Screen {
 enum class QuestionBatchOperation {
     MARK_READ, MARK_UNREAD, PIN, UNPIN, MAKE_PRIVATE, MAKE_PUBLIC, DELETE,
 }
+
+/** 回答必须包含非空白文字；图片只是可选附件，不能单独作为回答提交（与服务端一致）。 */
+internal fun answerSubmittable(text: String): Boolean = text.isNotBlank()
 
 /** 扫码授权登录页的状态。terminal 为空表示仍可扫码（pending）。 */
 data class ScanUiState(
@@ -124,6 +144,12 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         if (app.profiles.active() != null) Screen.Main else Screen.Onboarding,
     )
         private set
+
+    /** 设置页正在展示 TOTP 密钥/恢复码时强制 FLAG_SECURE（即使未开启全局防截屏）。 */
+    val sensitiveScreen: Boolean
+        get() = screen == Screen.Settings &&
+            (totpSecret.isNotBlank() || totpUri.isNotBlank() || recoveryCodes.isNotEmpty())
+
     var tab by mutableStateOf(TAB_QUESTIONS)
         private set
     var statusMessage by mutableStateOf("")
@@ -348,9 +374,13 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         private set
     var recoveryCodes by mutableStateOf<List<String>>(emptyList())
         private set
+    var editConflictPrompt by mutableStateOf<EditConflictPrompt?>(null)
+        private set
 
     private var pendingFocusQuestionId: Long? = null
     private var pendingVoteToken: String? = null
+    /** profileId -> 服务端确认的箱主 domain；用于把 /_/{domain}/{id} 深链路由到正确的站点。 */
+    private val profileDomains = mutableMapOf<String, String>()
     private var questionsJob: Job? = null
     private var questionsRequestSeq = 0L
     private var chatsJob: Job? = null
@@ -409,9 +439,17 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             return false
         }
         val prev = backStack.removeLastOrNull()
+        if (screen == Screen.Settings) clearSensitiveState()
         screen = prev ?: if (app.profiles.active() != null) Screen.Main else Screen.Onboarding
         if (screen is Screen.Main && prev == null) tab = TAB_QUESTIONS
         return true
+    }
+
+    /** 离开设置页/锁定时丢弃内存里的 TOTP 密钥与一次性恢复码，避免其长期驻留或被再次展示。 */
+    private fun clearSensitiveState() {
+        totpSecret = ""
+        totpUri = ""
+        recoveryCodes = emptyList()
     }
 
     fun selectTab(index: Int) {
@@ -442,7 +480,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     // ── 站点切换与初始加载 ──────────────────────────────────────────
 
-    private fun isCurrent(key: KeyFile): Boolean = app.profiles.activeId() == key.id
+    private fun isCurrent(key: KeyFile): Boolean {
+        val active = app.profiles.active() ?: return false
+        return active.id == key.id && active.token == key.token
+    }
 
     private fun toast(message: String) {
         if (message.isNotBlank()) Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -600,6 +641,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 val p = profileDeferred.await().getOrThrow()
                 if (!isCurrent(key)) return@launch
                 profile = p
+                if (p.user.domain.isNotBlank()) profileDomains[key.id] = p.user.domain.trim()
                 val page = questionsDeferred.await().getOrThrow()
                 if (!isCurrent(key)) return@launch
                 questions = page.items
@@ -637,7 +679,12 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         // 可能多个并发请求同时收到 401：只有第一次真正清理，后续请求直接忽略。
         if (!isCurrent(key)) return
         if (app.profiles.profiles().none { it.id == key.id }) return
-        app.profiles.resetActive()
+        app.profiles.resetIfActive(key.id, key.token)
+        val removed = app.profiles.profiles().none { it.id == key.id }
+        if (removed) {
+            profileDomains.remove(key.id)
+            LocalPrivacy.clearProfile(context, key.id)
+        }
         Notifications.removeProfileNotifications(context, key.id)
         refreshProfiles()
         NotificationService.refresh(context)
@@ -672,6 +719,64 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 if (isCurrent(key)) onErr(e.message ?: "操作失败")
             }
         }
+    }
+
+    private fun <T> apiCallEdit(
+        key: KeyFile,
+        block: suspend (KeyFile) -> T,
+        onOk: (T) -> Unit,
+        onErr: (String) -> Unit,
+        onConflict: (ApiException) -> Unit,
+    ) {
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { block(key) }
+                if (!isCurrent(key)) return@launch
+                onOk(result)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: KeyInvalidException) {
+                if (isCurrent(key)) handleKeyInvalid(key)
+            } catch (e: ApiException) {
+                if (!isCurrent(key)) return@launch
+                if (e.conflict) onConflict(e) else onErr(e.message ?: "操作失败")
+            } catch (e: Exception) {
+                if (isCurrent(key)) onErr(e.message ?: "操作失败")
+            }
+        }
+    }
+
+    private fun askEditConflict(
+        title: String,
+        onOverwrite: () -> Unit,
+        onLoadLatest: () -> Unit,
+        onCancel: () -> Unit = {},
+    ) {
+        editConflictPrompt = EditConflictPrompt(
+            title = title,
+            message = "内容已在其他设备更新。\n\n用我的修改覆盖：以本机当前编辑内容明确覆盖最新版本。\n放弃并加载最新：丢弃本次修改，读取其他设备保存的最新内容。",
+            onOverwrite = onOverwrite,
+            onLoadLatest = onLoadLatest,
+            onCancel = onCancel,
+        )
+    }
+
+    fun resolveConflictOverwrite() {
+        val p = editConflictPrompt ?: return
+        editConflictPrompt = null
+        p.onOverwrite()
+    }
+
+    fun resolveConflictLoadLatest() {
+        val p = editConflictPrompt ?: return
+        editConflictPrompt = null
+        p.onLoadLatest()
+    }
+
+    fun dismissEditConflict() {
+        val p = editConflictPrompt ?: return
+        editConflictPrompt = null
+        p.onCancel()
     }
 
     // ── 提问列表 ────────────────────────────────────────────────────
@@ -1007,18 +1112,23 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     fun submitAnswer(id: Long, answer: String, imageUri: Uri?) {
         val key = app.profiles.active() ?: return
         if (answering) return
-        if (answer.isBlank() && imageUri == null) {
-            toast("请填写回答内容或选择图片")
+        if (!answerSubmittable(answer)) {
+            // 服务端要求回答正文非空；纯图片提交必被拒绝，客户端先行拦截并提示。
+            toast("请填写回答文字（图片只能作为附加内容）")
             return
         }
         answering = true
-        apiCall(
+        sendAnswer(key, id, answer, imageUri, false)
+    }
+
+    private fun sendAnswer(key: KeyFile, id: Long, answer: String, imageUri: Uri?, force: Boolean) {
+        apiCallEdit(
             key,
             { k ->
                 val image = imageUri?.let { readImage(it) }
-                app.clientApi.answerQuestion(k.server, k.token, id, answer, image)
+                app.clientApi.answerQuestion(k.server, k.token, id, answer, image, force)
             },
-            { (msg, detail) ->
+            onOk = { (msg, detail) ->
                 answering = false
                 if (id == questionId) {
                     question = detail
@@ -1028,7 +1138,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 toast(msg.ifBlank { "回答已发布" })
                 scheduleQuestionListRefresh()
             },
-            { msg -> answering = false; toast(msg) },
+            onErr = { msg -> answering = false; toast(msg) },
+            onConflict = {
+                askEditConflict(
+                    title = "回答已被其他设备更新",
+                    onOverwrite = { sendAnswer(key, id, answer, imageUri, true) },
+                    onLoadLatest = {
+                        answering = false
+                        loadQuestion(id, showLoading = false)
+                        toast("已加载其他设备的最新回答")
+                    },
+                    onCancel = { answering = false },
+                )
+            },
         )
     }
 
@@ -1040,10 +1162,14 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             return
         }
         answering = true
-        apiCall(
+        sendFollowUpAnswer(key, qid, followUpId, answer, false)
+    }
+
+    private fun sendFollowUpAnswer(key: KeyFile, qid: Long, followUpId: Long, answer: String, force: Boolean) {
+        apiCallEdit(
             key,
-            { k -> app.clientApi.answerFollowUp(k.server, k.token, qid, followUpId, answer) },
-            { (msg, detail) ->
+            { k -> app.clientApi.answerFollowUp(k.server, k.token, qid, followUpId, answer, force) },
+            onOk = { (msg, detail) ->
                 answering = false
                 if (questionId == qid) {
                     question = detail
@@ -1053,7 +1179,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 toast(msg.ifBlank { "追问回答已发布" })
                 scheduleQuestionListRefresh()
             },
-            { msg -> answering = false; toast(msg) },
+            onErr = { msg -> answering = false; toast(msg) },
+            onConflict = {
+                askEditConflict(
+                    title = "追问回答已被其他设备更新",
+                    onOverwrite = { sendFollowUpAnswer(key, qid, followUpId, answer, true) },
+                    onLoadLatest = {
+                        answering = false
+                        loadQuestion(qid, showLoading = false)
+                        toast("已加载其他设备的最新追问回答")
+                    },
+                    onCancel = { answering = false },
+                )
+            },
         )
     }
 
@@ -1457,8 +1595,31 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 if (token != null) {
                     pendingVoteToken = null
                     val found = votes.firstOrNull { it.linkToken == token }
-                    if (found != null) openVote(found.id)
-                    else toast("未找到该投票（可能不属于当前站点）")
+                    if (found != null) {
+                        openVote(found.id)
+                    } else if (page.hasMore && page.nextCursor.isNotBlank()) {
+                        // link_token 可能不在第一页：沿 next_cursor 继续向后搜索，找到即打开。
+                        val nextCursor = page.nextCursor
+                        scope.launch {
+                            val result = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    findVoteAcrossPages(token, startCursor = nextCursor) { cursor ->
+                                        app.clientApi.listVotes(key.server, key.token, "", cursor, 30)
+                                    }
+                                }
+                            }
+                            if (!isCurrent(key)) return@launch
+                            result.onSuccess { matched ->
+                                if (matched != null) openVote(matched.id)
+                                else toast("未找到该投票（可能不属于当前站点）")
+                            }.onFailure { e ->
+                                if (e is KeyInvalidException) handleKeyInvalid(key)
+                                else toast("查找投票失败：${e.message ?: "网络错误"}")
+                            }
+                        }
+                    } else {
+                        toast("未找到该投票（可能不属于当前站点）")
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1688,16 +1849,20 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         busy = true
         val body = JSONObject(payload.toString())
         if (!body.has("action")) body.put("action", if (publish) "publish" else "draft")
-        apiCall(
+        sendVote(key, id, body, publish, false)
+    }
+
+    private fun sendVote(key: KeyFile, id: Long, body: JSONObject, publish: Boolean, force: Boolean) {
+        apiCallEdit(
             key,
             { k ->
-                val out = if (id > 0) app.clientApi.updateVote(k.server, k.token, id, body)
+                val out = if (id > 0) app.clientApi.updateVote(k.server, k.token, id, body, force)
                 else app.clientApi.createVote(k.server, k.token, body)
                 if (publish && out.vote.status == "draft") {
                     app.clientApi.publishVote(k.server, k.token, out.vote.id)
                 } else out
             },
-            { out ->
+            onOk = { out ->
                 busy = false
                 toast(if (publish) "投票已发布" else "投票已保存")
                 upsertVoteSummary(out.vote)
@@ -1713,7 +1878,19 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     }
                 }
             },
-            { msg -> busy = false; toast(msg) },
+            onErr = { msg -> busy = false; toast(msg) },
+            onConflict = {
+                askEditConflict(
+                    title = "投票已被其他设备更新",
+                    onOverwrite = { sendVote(key, id, body, publish, true) },
+                    onLoadLatest = {
+                        busy = false
+                        if (id > 0) loadVote(id, showLoading = false)
+                        toast("已加载其他设备的最新投票内容")
+                    },
+                    onCancel = { busy = false },
+                )
+            },
         )
     }
 
@@ -1936,22 +2113,37 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
      */
     private fun settingsAction(
         okMessage: String,
-        block: suspend (KeyFile) -> ((ClientSettings) -> ClientSettings)?,
+        block: suspend (KeyFile, Boolean) -> ((ClientSettings) -> ClientSettings)?,
     ) {
         val key = app.profiles.active() ?: return
         if (busy) return
-        busy = true
-        apiCall(
-            key,
-            { k -> block(k) },
-            { patch ->
-                busy = false
-                toast(okMessage)
-                val current = settings
-                if (patch != null && current != null) settings = patch(current)
-            },
-            { msg -> busy = false; toast(msg) },
-        )
+        fun send(force: Boolean) {
+            busy = true
+            apiCallEdit(
+                key,
+                { k -> block(k, force) },
+                onOk = { patch ->
+                    busy = false
+                    toast(okMessage)
+                    val current = settings
+                    if (patch != null && current != null) settings = patch(current)
+                },
+                onErr = { msg -> busy = false; toast(msg) },
+                onConflict = {
+                    askEditConflict(
+                        title = "设置已被其他设备更新",
+                        onOverwrite = { send(true) },
+                        onLoadLatest = {
+                            busy = false
+                            loadSettings(showLoading = false)
+                            toast("已加载其他设备的最新设置")
+                        },
+                        onCancel = { busy = false },
+                    )
+                },
+            )
+        }
+        send(false)
     }
 
     fun saveProfileDetails(
@@ -1963,7 +2155,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         theme: String,
     ) {
         val previousTheme = settings?.profile?.theme.orEmpty()
-        settingsAction("资料已保存") { k ->
+        settingsAction("资料已保存") { k, force ->
             val payload = JSONObject().apply {
                 put("name", name.trim())
                 put("intro", intro.trim())
@@ -1971,10 +2163,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 put("notify_email", notifyEmail)
                 put("telegram_chat_id", telegramChatId.trim())
             }
-            app.clientApi.updateProfile(k.server, k.token, payload)
+            app.clientApi.updateProfile(k.server, k.token, payload, force)
             var savedTheme = previousTheme
             if (theme != previousTheme) {
-                val o = app.clientApi.updateTheme(k.server, k.token, theme)
+                val o = app.clientApi.updateTheme(k.server, k.token, theme, force)
                 savedTheme = if (o.has("theme")) o.optText("theme") else theme
             }
             val finalTheme = savedTheme;
@@ -1993,8 +2185,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun saveChatSettings(maxMessages: Int, dailyLimit: Int) {
-        settingsAction("私聊设置已保存") { k ->
-            val o = app.clientApi.updateChatSettings(k.server, k.token, maxMessages, dailyLimit)
+        settingsAction("私聊设置已保存") { k, force ->
+            val o = app.clientApi.updateChatSettings(k.server, k.token, maxMessages, dailyLimit, force)
             val savedMax = if (o.has("chat_max_messages")) o.optInt("chat_max_messages", maxMessages) else maxMessages
             val savedDaily = if (o.has("chat_daily_limit")) o.optInt("chat_daily_limit", dailyLimit) else dailyLimit;
             { s: ClientSettings ->
@@ -2007,8 +2199,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         val featureKey = payload.optString("feature")
         val enabled = payload.optBoolean("enabled")
         val quota = payload.optLong("quota_limit", 0)
-        settingsAction("功能设置已保存") { k ->
-            app.clientApi.updateFeature(k.server, k.token, payload);
+        settingsAction("功能设置已保存") { k, force ->
+            app.clientApi.updateFeature(k.server, k.token, payload, force);
             { s: ClientSettings ->
                 val f = s.features[featureKey]
                 if (f == null) s else {
@@ -2027,7 +2219,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun resetFeatureQuota(feature: String) {
-        settingsAction("收集计数已清零") { k ->
+        settingsAction("收集计数已清零") { k, _ ->
             app.clientApi.resetFeatureQuota(k.server, k.token, feature);
             { s: ClientSettings ->
                 val f = s.features[feature]
@@ -2037,40 +2229,40 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun savePagePassword(password: String) {
-        settingsAction("页面访问密码已更新") { k ->
-            val o = app.clientApi.updatePagePassword(k.server, k.token, password)
+        settingsAction("页面访问密码已更新") { k, force ->
+            val o = app.clientApi.updatePagePassword(k.server, k.token, password, force)
             val has = if (o.has("has_page_password")) o.optBoolean("has_page_password") else password.isNotBlank();
             { s: ClientSettings -> s.copy(security = s.security.copy(hasPagePassword = has)) }
         }
     }
 
     fun saveAskPassword(password: String) {
-        settingsAction("提问密码已更新") { k ->
-            val o = app.clientApi.updateAskPassword(k.server, k.token, password)
+        settingsAction("提问密码已更新") { k, force ->
+            val o = app.clientApi.updateAskPassword(k.server, k.token, password, force)
             val has = if (o.has("has_ask_password")) o.optBoolean("has_ask_password") else password.isNotBlank();
             { s: ClientSettings -> s.copy(security = s.security.copy(hasAskPassword = has)) }
         }
     }
 
     fun saveHarassment(registerOnly: Boolean) {
-        settingsAction("防骚扰设置已保存") { k ->
-            val o = app.clientApi.updateHarassment(k.server, k.token, registerOnly)
+        settingsAction("防骚扰设置已保存") { k, force ->
+            val o = app.clientApi.updateHarassment(k.server, k.token, registerOnly, force)
             val saved = if (o.has("register_only")) o.optBoolean("register_only") else registerOnly;
             { s: ClientSettings -> s.copy(security = s.security.copy(harassmentRegisterOnly = saved)) }
         }
     }
 
     fun saveBlockWords(words: String) {
-        settingsAction("屏蔽词已保存") { k ->
-            val o = app.clientApi.updateBlockWords(k.server, k.token, words)
+        settingsAction("屏蔽词已保存") { k, force ->
+            val o = app.clientApi.updateBlockWords(k.server, k.token, words, force)
             val saved = if (o.has("block_words")) o.optText("block_words") else words;
             { s: ClientSettings -> s.copy(security = s.security.copy(blockWords = saved)) }
         }
     }
 
     fun saveStrictness(strictness: String) {
-        settingsAction("审核严格度已保存") { k ->
-            val o = app.clientApi.updateModerationStrictness(k.server, k.token, strictness)
+        settingsAction("审核严格度已保存") { k, force ->
+            val o = app.clientApi.updateModerationStrictness(k.server, k.token, strictness, force)
             val saved = o.optText("strictness").ifBlank { strictness };
             { s: ClientSettings ->
                 s.copy(security = s.security.copy(moderationStrictness = saved, effectiveStrictness = saved))
@@ -2079,8 +2271,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun saveTags(tags: String, showInHome: Boolean) {
-        settingsAction("标签已保存") { k ->
-            val o = app.clientApi.updateTags(k.server, k.token, tags, showInHome)
+        settingsAction("标签已保存") { k, force ->
+            val o = app.clientApi.updateTags(k.server, k.token, tags, showInHome, force)
             val savedTags = if (o.has("tags")) o.optText("tags") else tags
             val savedShow = if (o.has("show_in_home")) o.optBoolean("show_in_home") else showInHome;
             { s: ClientSettings ->
@@ -2480,6 +2672,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             toast(err)
             return
         }
+        profileDomains.remove(id)
+        // 删除站点后立即清理该站点的草稿、HTTP 缓存与图片缓存，避免共享设备上残留隐私内容。
+        LocalPrivacy.clearProfile(context, id)
         Notifications.removeProfileNotifications(context, id)
         refreshProfiles()
         statusMessage = app.profiles.message()
@@ -2665,6 +2860,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     /**
      * 打开外部提问箱链接：只接受 http/https；匹配本机已登录站点（同源）就切站点并
      * 在原生页面直达题目/投票/首页，绝不加载 WebView。未登录站点提示先行登录。
+     *
+     * /_/{domain}/{id} 必须匹配同源且箱主 domain 一致的 profile，不能落到同源第一个站点，
+     * 否则同一台服务器上的多个箱主会打开到别人的同号问题。domain 优先读服务端 profile 的 user.domain，
+     * 其次才看手工密钥文件里可能携带的 target；未知 domain 时按需查询同源候选站点后再决定。
      */
     fun openExternalLink(raw: String) {
         val safe = KeyFiles.allowedExternalUrl(raw)
@@ -2681,16 +2880,64 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             toast("链接格式不正确")
             return
         }
+        val link = parseBoxLink(safe)
         val list = app.profiles.profiles()
-        val match = list.firstOrNull { sameOrigin(it.server, target) }
-        if (match == null) {
-            val msg = "链接对应的站点（${target.host}）尚未在客户端登录，请先登录该站点。"
-            statusMessage = msg
-            toast(msg)
-            backStack.clear()
-            screen = Screen.Onboarding
+        val sameOrigin = list.filter { sameServerOrigin(it.server, safe) }
+        if (sameOrigin.isEmpty()) {
+            showLinkSiteNotLogged(target.host.orEmpty(), link.domain)
             return
         }
+        if (link.domain.isBlank()) {
+            // /vote/{token} 等没有 domain 的链接维持旧行为：同源第一个站点。
+            openMatchedProfileLink(sameOrigin.first(), link)
+            return
+        }
+        val knownMatch = selectProfileForLink(list, safe) { profileDomains[it.id] ?: boxDomainOfProfile(it) }
+        if (knownMatch != null) {
+            openMatchedProfileLink(knownMatch, link)
+            return
+        }
+        if (sameOrigin.none { profileDomains[it.id].isNullOrBlank() }) {
+            // 所有同源站点的 domain 都已知且都不匹配：绝不回退打开其他箱主。
+            showLinkSiteNotLogged(target.host.orEmpty(), link.domain)
+            return
+        }
+        // 同源候选的 domain 尚未知：拉取 profile 确认后再路由；仍无法确认则提示未登录。
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                for (candidate in sameOrigin) {
+                    if (!profileDomains[candidate.id].isNullOrBlank()) continue
+                    runCatching { app.clientApi.profile(candidate.server, candidate.token) }
+                        .onSuccess { p ->
+                            val d = p.user.domain.trim()
+                            if (d.isNotEmpty() && app.profiles.profiles().any { it.id == candidate.id }) {
+                                profileDomains[candidate.id] = d
+                            }
+                        }
+                }
+            }
+            val match = selectProfileForLink(list, safe) { profileDomains[it.id] ?: boxDomainOfProfile(it) }
+            if (match == null) {
+                showLinkSiteNotLogged(target.host.orEmpty(), link.domain)
+            } else {
+                openMatchedProfileLink(match, link)
+            }
+        }
+    }
+
+    private fun showLinkSiteNotLogged(host: String, domain: String) {
+        val msg = if (domain.isNotBlank()) {
+            "提问箱「$domain」尚未在本客户端登录，或密钥已失效，请先在站点添加对应账号的密钥。"
+        } else {
+            "链接对应的站点（$host）尚未在客户端登录，请先登录该站点。"
+        }
+        statusMessage = msg
+        toast(msg)
+        backStack.clear()
+        screen = Screen.Onboarding
+    }
+
+    private fun openMatchedProfileLink(match: KeyFile, link: BoxLinkTarget) {
         if (match.id != app.profiles.activeId()) {
             val err = app.profiles.activate(match.id)
             if (err != null) {
@@ -2701,33 +2948,14 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             NotificationService.refresh(context)
         }
         statusMessage = ""
-        val seg = target.pathSegments
-        val qid = parseQuestionId(seg)
-        val voteToken = if (seg.size >= 2 && seg[0] == "vote") seg[1] else null
         backStack.clear()
-        openActiveSite(focusQuestionId = qid, voteToken = voteToken)
+        openActiveSite(
+            focusQuestionId = link.questionId,
+            voteToken = link.voteToken.takeIf { it.isNotBlank() },
+        )
     }
 
-    private fun parseQuestionId(segments: List<String>): Long? {
-        // /_/{domain}/{questionId} 或 /_/{domain}/questions/{questionId}
-        if (segments.size >= 3 && segments[0] == "_") {
-            segments.lastOrNull()?.toLongOrNull()?.let { return it.takeIf { id -> id > 0 } }
-        }
-        return null
-    }
-
-    private fun sameOrigin(server: String, target: Uri): Boolean {
-        val s = runCatching { Uri.parse(server) }.getOrNull() ?: return false
-        fun effectivePort(u: Uri): Int = when {
-            u.port != -1 -> u.port
-            u.scheme.equals("https", ignoreCase = true) -> 443
-            u.scheme.equals("http", ignoreCase = true) -> 80
-            else -> -1
-        }
-        return s.scheme.equals(target.scheme, ignoreCase = true) &&
-            s.host.equals(target.host, ignoreCase = true) &&
-            effectivePort(s) == effectivePort(target)
-    }
+    private fun parseQuestionId(segments: List<String>): Long? = parseBoxLinkSegments(segments).questionId
 
     fun openExternal(uri: Uri) {
         val safe = KeyFiles.allowedExternalUrl(uri.toString()) ?: return
@@ -2918,6 +3146,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     private val updateManager = UpdateManager(context.applicationContext, app.api, app.http)
     private var downloadedApk: File? = null
+    /** 只有 downloadUpdate 收到校验通过的 DownloadedUpdate 后才为 true；安装入口强制检查。 */
+    private var downloadedApkVerified = false
     private var silentUpdateJob: Job? = null
 
     private fun updateMessageFor(st: VersionStatus): String = when {
@@ -3009,6 +3239,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 updateSnapshot = null
                 updateReady = false
                 downloadedApk = null
+                downloadedApkVerified = false
                 updateMessage = updateMessageFor(st)
                 saveUpdateNotice(st)
             }.onFailure { e ->
@@ -3021,10 +3252,20 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         if (updateBusy) return
         val st = updateStatus ?: return
         if (!st.updateAvailable || st.downloadUrl.isEmpty()) return
+        if (!isTrustedChecksumUrl(st.checksumUrl)) {
+            // 没有可信校验源时禁止自动下载/安装，只能引导用户去浏览器手动下载。
+            updateReady = false
+            downloadedApk = null
+            downloadedApkVerified = false
+            updateMessage = "该版本缺少可信的 SHA-256 校验信息，已禁用自动更新，请使用「浏览器手动下载」。"
+            openUpdateDownloadPage()
+            return
+        }
         scope.launch {
             updateBusy = true
             updateReady = false
             downloadedApk = null
+            downloadedApkVerified = false
             updateMessage = "正在准备下载…"
             val spec = UpdateSpec(version = st.latest, downloadUrl = st.downloadUrl, checksumUrl = st.checksumUrl)
             val res = withContext(Dispatchers.IO) {
@@ -3044,18 +3285,44 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 }
             }
             updateBusy = false
-            res.onSuccess { file ->
-                downloadedApk = file
-                updateReady = true
-                updateMessage = "下载完成，点击「安装更新」。"
+            res.onSuccess { downloaded ->
+                if (!downloaded.checksumVerified || !downloaded.signerVerified) {
+                    downloadedApk = null
+                    downloadedApkVerified = false
+                    updateReady = false
+                    updateMessage = "安装包未通过完整性校验，已阻止安装。请重新检查更新。"
+                } else {
+                    downloadedApk = downloaded.file
+                    downloadedApkVerified = true
+                    updateReady = true
+                    updateMessage = "下载完成，已通过 SHA-256 与签名校验，点击「安装更新」。"
+                }
             }.onFailure { e ->
+                downloadedApk = null
+                downloadedApkVerified = false
+                updateReady = false
                 updateMessage = "更新下载失败：${e.message ?: "未知错误"}"
             }
         }
     }
 
+    /** 没有可信校验信息（或用户主动想手动安装）时，用浏览器打开官方下载地址。 */
+    fun openUpdateDownloadPage() {
+        val st = updateStatus ?: return
+        if (!st.updateAvailable || st.downloadUrl.isEmpty()) return
+        openExternal(Uri.parse(st.downloadUrl))
+    }
+
     fun installUpdate() {
         val file = downloadedApk ?: return
+        if (!downloadedApkVerified) {
+            // 防回归：任何未通过 SHA-256/签名门禁的文件都不得进入系统安装器。
+            downloadedApk = null
+            updateReady = false
+            downloadedApkVerified = false
+            updateMessage = "安装包未通过完整性校验，已阻止安装。请重新检查更新并下载。"
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
             updateMessage = "请先允许本应用「安装未知应用」，返回后再点「安装更新」。"
             runCatching {
@@ -3080,6 +3347,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     fun handleDeepLink(profileId: String?, targetUrl: String?) {
         var effectiveTarget = targetUrl
         var focusId: Long? = null
+        var voteToken: String? = null
         if (!profileId.isNullOrEmpty()) {
             val target = app.profiles.profiles().firstOrNull { it.id == profileId }
             if (target == null) {
@@ -3118,11 +3386,21 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                     raw.startsWith("/") && !raw.startsWith("//") -> active.server.trimEnd('/') + raw
                     else -> ""
                 }
-                if (full.isNotEmpty()) focusId = parseQuestionId(Uri.parse(full).pathSegments)
+                if (full.isNotEmpty()) {
+                    if (!sameServerOrigin(active.server, full)) {
+                        // 通知附加的绝对 URL 可能被篡改/来自旧站点：跨源一律不解析、不打开。
+                        statusMessage = "通知链接不属于当前站点，已忽略目标页面。"
+                        toast(statusMessage)
+                    } else {
+                        val link = parseBoxLink(full)
+                        focusId = link.questionId
+                        voteToken = link.voteToken.takeIf { it.isNotBlank() }
+                    }
+                }
                 effectiveTarget = null
             }
             backStack.clear()
-            openActiveSite(focusQuestionId = focusId)
+            openActiveSite(focusQuestionId = focusId, voteToken = voteToken)
         } else {
             statusMessage = "请先登录站点。"
             screen = Screen.Onboarding

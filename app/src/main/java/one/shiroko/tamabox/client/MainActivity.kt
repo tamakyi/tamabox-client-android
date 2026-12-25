@@ -12,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.runtime.LaunchedEffect
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import one.shiroko.tamabox.client.core.Prefs
@@ -45,6 +46,11 @@ class MainActivity : FragmentActivity() {
         controller.setScreenSecurityUpdater { applyScreenSecurity() }
         applyScreenSecurity()
         setContent {
+            // 进入 TOTP 密钥/恢复码页面（设置页内展示敏感内容）或开启防截屏时立即加 FLAG_SECURE，
+            // 离开该页面后恢复用户设置。
+            LaunchedEffect(controller.blockScreenshots, controller.sensitiveScreen) {
+                applyScreenSecurity()
+            }
             TamaBoxTheme {
                 TamaBoxApp(controller)
             }
@@ -168,8 +174,8 @@ class MainActivity : FragmentActivity() {
         val can = runCatching { BiometricManager.from(this).canAuthenticate(authenticators) }
             .getOrDefault(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
-            // 没有可用的锁屏/生物识别时直接放行，避免把用户锁在门外。
-            controller.onUnlockSucceeded()
+            // 应用锁 fail-closed：不能因为系统验证暂不可用就自动放行已锁定的内容。
+            controller.onUnlockError("设备验证不可用，请先在系统设置中设置锁屏后再解锁。")
             return
         }
         if (supportFragmentManager.findFragmentByTag(BIO_TAG) != null) return
@@ -207,7 +213,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun applyScreenSecurity() {
-        if (Prefs.blockScreenshotsEnabled(this)) {
+        if (Prefs.blockScreenshotsEnabled(this) || controller.sensitiveScreen) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)

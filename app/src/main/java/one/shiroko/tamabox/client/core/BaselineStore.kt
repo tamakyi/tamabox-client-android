@@ -112,4 +112,35 @@ object Prefs {
         draftPrefs(context).edit().remove(name).apply()
         prefs(context).edit().remove(name).apply()
     }
+
+    /** 删除某个站点（profileId）的全部回答/追问/私聊草稿，包括旧版残留在主 prefs 的副本。 */
+    fun clearDraftsForProfile(context: Context, profileId: String) {
+        if (profileId.isBlank()) return
+        val drafts = draftPrefs(context)
+        val legacy = prefs(context)
+        val toRemove = drafts.all.keys.filter { draftKeyBelongsToProfile(it, profileId) }
+        if (toRemove.isNotEmpty()) {
+            val editor = drafts.edit()
+            toRemove.forEach { editor.remove(it) }
+            editor.apply()
+        }
+        val legacyRemove = legacy.all.keys.filter { draftKeyBelongsToProfile(it, profileId) }
+        if (legacyRemove.isNotEmpty()) {
+            val editor = legacy.edit()
+            legacyRemove.forEach { editor.remove(it) }
+            editor.apply()
+        }
+    }
+}
+
+/**
+ * 草稿 key 约定为 draft_answer_{profileId}_{qid} / draft_followup_{profileId}_{qid}_{fid} /
+ * draft_chat_{profileId}_{token}。profileId 是随机十六进制，不会包含下划线，按前缀精确匹配即可。
+ */
+internal fun draftKeyBelongsToProfile(storedKey: String, profileId: String): Boolean {
+    if (profileId.isBlank()) return false
+    val key = storedKey.removePrefix("draft_")
+    return key.startsWith("answer_${profileId}_") ||
+        key.startsWith("followup_${profileId}_") ||
+        key.startsWith("chat_${profileId}_")
 }

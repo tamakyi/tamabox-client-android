@@ -13,6 +13,7 @@ import one.shiroko.tamabox.client.TamaBoxApplication
 import one.shiroko.tamabox.client.core.KeyInvalidException
 import one.shiroko.tamabox.client.core.Prefs
 import one.shiroko.tamabox.client.core.notificationProfileKey
+import one.shiroko.tamabox.client.ui.LocalPrivacy
 import java.util.concurrent.TimeUnit
 
 /**
@@ -53,9 +54,15 @@ class NotificationFallbackWorker(
             Result.success()
         } catch (e: KeyInvalidException) {
             app.baselines.clear(profileKey)
-            app.profiles.resetActive()
+            // 只清理本次轮询实际使用的那一把 key；旧 key 的 401 不能误删后来激活的新站点。
+            val activeBefore = app.profiles.activeId()
+            app.profiles.resetIfActive(key.id, key.token)
+            val removed = app.profiles.profiles().none { it.id == key.id }
+            if (removed) LocalPrivacy.clearProfile(applicationContext, key.id)
             Notifications.removeProfileNotifications(applicationContext, key.id)
-            Notifications.showSessionInvalid(applicationContext, app.profiles.active() != null)
+            if (app.profiles.activeId() != activeBefore) {
+                Notifications.showSessionInvalid(applicationContext, app.profiles.active() != null)
+            }
             Result.success()
         } catch (e: Exception) {
             Result.retry()

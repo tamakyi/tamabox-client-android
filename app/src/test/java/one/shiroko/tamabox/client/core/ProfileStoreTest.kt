@@ -97,4 +97,26 @@ class ProfileStoreTest {
         assertEquals("tbk_legacy", store.activeProfile()?.token)
         assertTrue(store.activeProfile()?.id?.isNotEmpty() == true)
     }
+
+    @Test
+    fun resetIfActiveOnlyRemovesMatchingActiveKey() {
+        val file = tmp.newFile("client.key")
+        val manager = ProfileManager(file, FakeCipher())
+        assertNull(manager.addProfile(key("tbk_a")))
+        assertNull(manager.addProfile(key("tbk_b")))
+        val first = manager.profiles().first { it.token == "tbk_a" }
+        val second = manager.profiles().first { it.token == "tbk_b" }
+        assertEquals("tbk_b", manager.active()?.token)
+
+        // 延迟到达的旧站点 401 不得删掉后来切换激活的新站点。
+        assertNull(manager.resetIfActive(first.id, first.token))
+        assertEquals(2, manager.profiles().size)
+        assertEquals("tbk_b", manager.active()?.token)
+        assertNull(manager.resetIfActive(second.id, "wrong-token"))
+        assertEquals("tbk_b", manager.active()?.token)
+
+        assertNull(manager.resetIfActive(second.id, second.token))
+        assertEquals(1, manager.profiles().size)
+        assertEquals("tbk_a", manager.active()?.token)
+    }
 }

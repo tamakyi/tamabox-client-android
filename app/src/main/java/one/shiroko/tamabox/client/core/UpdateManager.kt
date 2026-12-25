@@ -2,6 +2,8 @@ package one.shiroko.tamabox.client.core
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -9,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -41,6 +44,13 @@ data class UpdateSnapshot(
     }
 }
 
+/** 下载并通过完整性门禁的安装包。字段为 true 才能交给系统安装器。 */
+data class DownloadedUpdate(
+    val file: File,
+    val checksumVerified: Boolean,
+    val signerVerified: Boolean,
+)
+
 /** APK 完整性校验结论。UNAVAILABLE 表示拿不到可信的期望哈希，必须按失败处理。 */
 internal enum class ChecksumVerdict { OK, MISMATCH, UNAVAILABLE }
 
@@ -55,6 +65,32 @@ internal fun verifySha256(expected: String?, actualHex: String): ChecksumVerdict
         return ChecksumVerdict.UNAVAILABLE
     }
     return if (exp == actualHex.trim().lowercase()) ChecksumVerdict.OK else ChecksumVerdict.MISMATCH
+}
+
+/**
+ * 可信校验源：只接受本仓库 GitHub Release 资产（或本仓库 raw 文件）里的哈希。
+ * 下载包仍可走镜像重试，但期望哈希绝不从镜像/站点自带校验地址/任意第三方地址获取 ——
+ * 否则提供安装包的一方可以同时伪造哈希，完整性门禁形同虚设。
+ */
+internal fun isTrustedChecksumUrl(raw: String): Boolean {
+    val uri = runCatching { URI(raw.trim()) }.getOrNull() ?: return false
+    if (!uri.scheme.equals("https", ignoreCase = true)) return false
+    if (uri.userInfo != null || uri.host.isNullOrBlank() || uri.rawFragment != null) return false
+    val path = uri.rawPath.orEmpty().lowercase()
+    return when (uri.host.lowercase()) {
+        "github.com" -> path.startsWith("/tamakyi/tamabox-client-android/releases/")
+        "raw.githubusercontent.com" -> path.startsWith("/tamakyi/tamabox-client-android/")
+        else -> false
+    }
+}
+
+/**
+ * 自动更新总门禁：没有可信 checksum 地址、取不到期望哈希、格式错误或哈希不匹配，一律不可安装。
+ * 任何分支都不存在「校验文件缺失就放行」的 fail-open 路径。
+ */
+internal fun verifyUpdateChecksum(checksumUrl: String?, expected: String?, actualHex: String): ChecksumVerdict {
+    if (!isTrustedChecksumUrl(checksumUrl.orEmpty())) return ChecksumVerdict.UNAVAILABLE
+    return verifySha256(expected, actualHex)
 }
 
 /**
@@ -82,11 +118,23 @@ class UpdateManager(
     suspend fun download(
         spec: UpdateSpec,
         onProgress: (UpdateSnapshot) -> Unit,
-    ): Result<File> = withContext(Dispatchers.IO) {
+    ): Result<DownloadedUpdate> = withContext(Dispatchers.IO) {
         val version = sanitizeVersionName(spec.version)
         val finalFile = File(updatesDir, "tamabox-client-$version.apk")
         val partFile = File(updatesDir, "tamabox-client-$version.apk.part")
         if (partFile.exists()) partFile.delete()
+
+        // 自动下载/安装前先验证校验源：无校验信息或来自不可信来源的更新一律拒绝。
+        if (spec.checksumUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("该版本缺少 SHA-256 校验信息，已取消自动更新，请前往 GitHub Release 手动下载"),
+            )
+        }
+        if (!isTrustedChecksumUrl(spec.checksumUrl)) {
+            return@withContext Result.failure(
+                IllegalStateException("校验文件来源不可信（仅接受本仓库 GitHub Release），已取消自动更新"),
+            )
+        }
 
         onProgress(UpdateSnapshot(state = UpdateSnapshot.STATE_CONNECTING, version = version, message = "正在连接下载服务器…"))
         val direct = runCatching { attempt(spec, spec.downloadUrl, partFile, mirrorUsed = false, onProgress) }
@@ -120,23 +168,23 @@ class UpdateManager(
             return@withContext Result.failure(IllegalStateException("保存安装包失败"))
         }
 
-        var verified = false
-        if (spec.checksumUrl.isNotEmpty()) {
-            onProgress(UpdateSnapshot(state = UpdateSnapshot.STATE_VERIFYING, version = version, message = "正在校验安装包…"))
-            val expected = runCatching { fetchExpectedSha256(spec.checksumUrl) }.getOrNull()
-            when (verifySha256(expected, outcome.sha256Hex)) {
-                ChecksumVerdict.OK -> verified = true
-                ChecksumVerdict.MISMATCH -> {
-                    finalFile.delete()
-                    return@withContext Result.failure(IllegalStateException("安装包 SHA-256 校验失败，已删除下载文件"))
-                }
-                ChecksumVerdict.UNAVAILABLE -> {
-                    // 配了校验地址却拿不到期望哈希：无论直连还是镜像，一律 fail-closed。
-                    // 不能因为「取校验文件失败」就静默安装未校验的 APK。
-                    finalFile.delete()
-                    return@withContext Result.failure(IllegalStateException("无法获取校验文件，已取消安装（不安装未校验的安装包）"))
-                }
+        onProgress(UpdateSnapshot(state = UpdateSnapshot.STATE_VERIFYING, version = version, message = "正在校验安装包…"))
+        val expected = runCatching { fetchExpectedSha256(spec.checksumUrl) }.getOrNull()
+        when (verifyUpdateChecksum(spec.checksumUrl, expected, outcome.sha256Hex)) {
+            ChecksumVerdict.OK -> Unit
+            ChecksumVerdict.MISMATCH -> {
+                finalFile.delete()
+                return@withContext Result.failure(IllegalStateException("安装包 SHA-256 校验失败，已删除下载文件"))
             }
+            ChecksumVerdict.UNAVAILABLE -> {
+                // 没配校验、地址不可信、取不到校验文件或内容格式错误：一律 fail-closed。
+                finalFile.delete()
+                return@withContext Result.failure(IllegalStateException("无法取得可信的 SHA-256 校验值，已取消安装（不安装未校验的安装包）"))
+            }
+        }
+        if (!verifyApkSigner(finalFile)) {
+            finalFile.delete()
+            return@withContext Result.failure(IllegalStateException("安装包签名与当前应用不一致或无法读取，已删除下载文件"))
         }
         onProgress(
             UpdateSnapshot(
@@ -146,11 +194,11 @@ class UpdateManager(
                 total = outcome.bytes,
                 percent = 100,
                 mirrorUsed = outcome.mirrorUsed,
-                checksumVerified = verified,
+                checksumVerified = true,
                 message = "下载完成，点击安装",
             ),
         )
-        Result.success(finalFile)
+        Result.success(DownloadedUpdate(finalFile, checksumVerified = true, signerVerified = true))
     }
 
     private fun attempt(
@@ -221,6 +269,45 @@ class UpdateManager(
             return hash
         }
     }
+
+    /**
+     * SHA-256 之外再用系统签名校验兜底：更新包必须与当前安装的 App 同包名、同签名证书。
+     * 防止校验源本身配置错误或发布物被替换成其他签名渠道的包。读取失败同样按不通过处理。
+     */
+    @Suppress("DEPRECATION")
+    private fun verifyApkSigner(apk: File): Boolean = runCatching {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(apk.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageArchiveInfo(apk.absolutePath, flags)
+        } ?: return false
+        if (archive.packageName != context.packageName) return false
+        val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageInfo(context.packageName, flags)
+        }
+        fun digests(info: android.content.pm.PackageInfo): Set<String> {
+            val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.signingInfo?.apkContentsSigners ?: return emptySet()
+            } else {
+                info.signatures ?: return emptySet()
+            }
+            return signatures.map { sig ->
+                MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+                    .joinToString("") { "%02x".format(it) }
+            }.toSet()
+        }
+        val archiveSigners = digests(archive)
+        val currentSigners = digests(current)
+        archiveSigners.isNotEmpty() && archiveSigners.any { it in currentSigners }
+    }.getOrDefault(false)
 
     /** 调起系统安装器；Android 8+ 需用户已为本应用开启「安装未知应用」。 */
     fun install(apk: File): Result<Unit> = runCatching {

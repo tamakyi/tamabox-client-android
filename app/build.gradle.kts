@@ -17,8 +17,8 @@ fun signingValue(env: String, prop: String): String? =
 val releaseStorePath = signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
 
 // 版本号可由 CI 通过 -PversionName=v1.2.3 -PversionCode=10203 注入，本地构建回落默认值。
-val releaseVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.4.4"
-val releaseVersionCode = (project.findProperty("versionCode") as String?)?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 10004
+val releaseVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.4.5"
+val releaseVersionCode = (project.findProperty("versionCode") as String?)?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 10005
 
 android {
     namespace = "one.shiroko.tamabox.client"

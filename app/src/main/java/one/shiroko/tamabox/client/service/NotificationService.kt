@@ -18,6 +18,7 @@ import one.shiroko.tamabox.client.core.NotificationPoller
 import one.shiroko.tamabox.client.core.NotificationSummary
 import one.shiroko.tamabox.client.core.PollerListener
 import one.shiroko.tamabox.client.core.Prefs
+import one.shiroko.tamabox.client.ui.LocalPrivacy
 
 /**
  * 前台服务：持有 SSE/轮询通知器，进程在后台时保持新提问提醒。
@@ -82,9 +83,16 @@ class NotificationService : Service(), PollerListener {
 
     override fun onKeyInvalid(profile: KeyFile) {
         val app = application as TamaBoxApplication
-        app.profiles.resetActive()
+        // 401 回调携带发起轮询的 key 身份：只有它仍是当前激活站点时才清理，
+        // 避免旧站点的延迟响应删掉用户刚刚切换到的新站点。
+        val activeBefore = app.profiles.activeId()
+        app.profiles.resetIfActive(profile.id, profile.token)
+        val removed = app.profiles.profiles().none { it.id == profile.id }
+        if (removed) LocalPrivacy.clearProfile(this, profile.id)
         Notifications.removeProfileNotifications(this, profile.id)
-        Notifications.showSessionInvalid(this, app.profiles.active() != null)
+        if (app.profiles.activeId() != activeBefore) {
+            Notifications.showSessionInvalid(this, app.profiles.active() != null)
+        }
     }
 
     override fun onDestroy() {

@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
@@ -132,6 +133,23 @@ fun TamaBoxApp(controller: AppController) {
                 LockScreen(controller)
             }
             if (!controller.locked) ImageViewerHost()
+            controller.editConflictPrompt?.let { prompt ->
+                AlertDialog(
+                    onDismissRequest = { controller.dismissEditConflict() },
+                    title = { Text(prompt.title) },
+                    text = { Text(prompt.message) },
+                    confirmButton = {
+                        TextButton(onClick = { controller.resolveConflictOverwrite() }) {
+                            Text("用我的修改覆盖")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { controller.resolveConflictLoadLatest() }) {
+                            Text("放弃并加载最新")
+                        }
+                    },
+                )
+            }
         }
     }
     }

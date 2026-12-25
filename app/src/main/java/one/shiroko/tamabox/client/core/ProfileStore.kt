@@ -231,8 +231,25 @@ class ProfileManager(
      */
     @Synchronized
     fun resetActive(): String? {
+        val current = data.activeProfile() ?: return null
+        return removeCurrent(current)
+    }
+
+    /**
+     * 401 失效回调的身份限定版本：只有发起请求的站点仍是当前激活站点，
+     * 且 token 一致时才清理。旧站点的延迟 401 绝不能删掉后来切换激活的新站点。
+     */
+    @Synchronized
+    fun resetIfActive(profileId: String, token: String? = null): String? {
+        val current = data.activeProfile() ?: return null
+        if (current.id != profileId) return null
+        if (!token.isNullOrEmpty() && current.token != token) return null
+        return removeCurrent(current)
+    }
+
+    @Synchronized
+    private fun removeCurrent(current: KeyFile): String? {
         val next = data.clone()
-        val current = next.activeProfile() ?: return null
         val kept = next.profiles.filter { it.id != current.id }.toMutableList()
         next.profiles.clear()
         next.profiles.addAll(kept)

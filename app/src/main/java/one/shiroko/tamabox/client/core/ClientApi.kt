@@ -110,6 +110,7 @@ data class FollowUpItem(
     val content: String,
     val answer: String,
     val createdAt: String,
+    val revision: String = "",
 )
 
 data class QuestionDetail(
@@ -128,6 +129,7 @@ data class QuestionDetail(
     val followUps: List<FollowUpItem>,
     val followUpLimit: Int,
     val nextUnreadId: Long,
+    val answerRevision: String = "",
 )
 
 data class ActionResult(
@@ -255,6 +257,7 @@ data class VoteDetail(
     val canDelete: Boolean,
     val maxOptionLen: Int,
     val maxCustomLen: Int,
+    val revision: String = "",
 )
 
 data class SettingsUser(
@@ -356,6 +359,7 @@ data class ClientSettings(
     val themes: List<ThemeOption>,
     val clientKeyPolicy: KeyPolicy,
     val serverTime: String,
+    val revision: String = "",
 )
 
 data class ClientKeyItem(
@@ -551,6 +555,37 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
         .callTimeout(120, TimeUnit.SECONDS)
         .build()
 
+    // 无数据库加列的乐观并发：缓存最近一次 GET/写入返回的 revision，按 server+token+资源隔离。
+    private val editRevisions = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun editKey(server: String, token: String, key: String): String =
+        server.trim().trimEnd('/') + "|" + token.trim() + "|" + key
+
+    private fun rememberEditRevision(server: String, token: String, key: String, revision: String) {
+        if (revision.isNotBlank()) editRevisions[editKey(server, token, key)] = revision
+    }
+
+    private fun cachedEditRevision(server: String, token: String, key: String): String =
+        editRevisions[editKey(server, token, key)].orEmpty()
+
+    private suspend fun ensureEditRevision(
+        server: String,
+        token: String,
+        key: String,
+        loader: suspend () -> Unit,
+    ): String {
+        if (cachedEditRevision(server, token, key).isNotBlank()) return cachedEditRevision(server, token, key)
+        loader()
+        return cachedEditRevision(server, token, key)
+    }
+
+    private fun rememberQuestionRevisions(server: String, token: String, d: QuestionDetail) {
+        rememberEditRevision(server, token, "answer:${d.id}", d.answerRevision)
+        for (fu in d.followUps) {
+            rememberEditRevision(server, token, "followup:${d.id}:${fu.id}", fu.revision)
+        }
+    }
+
     private class RawResponse(val code: Int, val body: ByteArray)
 
     /**
@@ -596,6 +631,8 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
         json: JSONObject? = null,
         multipart: MultipartBody? = null,
         accept: String = "application/json",
+        editRevision: String? = null,
+        editForce: Boolean = false,
     ): ByteArray {
         val base = server.trim().trimEnd('/') + path
         val url = base.toHttpUrlOrNull() ?: throw ApiException("站点地址无效")
@@ -606,6 +643,8 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
             .header("User-Agent", userAgent)
             .header("Accept", accept)
         if (token.isNotBlank()) reqBuilder.header("Authorization", "Bearer ${token.trim()}")
+        if (!editRevision.isNullOrBlank()) reqBuilder.header("X-Edit-Revision", editRevision)
+        if (editForce) reqBuilder.header("X-Edit-Force", "1")
         val body = when {
             multipart != null -> multipart
             json != null -> json.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
@@ -641,11 +680,22 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
                     continue
                 }
                 val text = raw.body.toString(Charsets.UTF_8)
+                var conflict = false
+                var conflictCode = ""
+                var currentRevision = ""
                 val message = runCatching {
                     val o = JSONObject(text)
+                    conflict = o.optBoolean("conflict")
+                    conflictCode = o.optText("code")
+                    currentRevision = o.optText("revision")
                     o.optText("error").ifBlank { o.optText("message") }
                 }.getOrDefault("")
-                throw ApiException(message.ifBlank { "站点返回 HTTP ${raw.code}" })
+                throw ApiException(
+                    message.ifBlank { "站点返回 HTTP ${raw.code}" },
+                    conflict = conflict,
+                    conflictCode = conflictCode,
+                    currentRevision = currentRevision,
+                )
             }
             return raw.body
         }
@@ -681,8 +731,17 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
     private suspend fun getJson(server: String, token: String, path: String, query: Map<String, String?> = emptyMap()): JSONObject =
         jsonOf(send(server, token, "GET", path, query))
 
-    private suspend fun postJson(server: String, token: String, path: String, payload: JSONObject? = null): JSONObject =
-        jsonOf(send(server, token, "POST", path, json = payload, multipart = null))
+    private suspend fun postJson(
+        server: String,
+        token: String,
+        path: String,
+        payload: JSONObject? = null,
+        editRevision: String? = null,
+        editForce: Boolean = false,
+    ): JSONObject = jsonOf(
+        send(server, token, "POST", path, json = payload, multipart = null,
+            editRevision = editRevision, editForce = editForce),
+    )
 
     private fun multipart(parts: Map<String, String>, image: UploadImage?): MultipartBody {
         val b = MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -758,10 +817,11 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
         askImages = o.arr("ask_images").toStringList(),
         answerImages = o.arr("answer_images").toStringList(),
         followUps = o.arr("follow_ups").mapObjects {
-            FollowUpItem(it.optLong("id"), it.optText("content"), it.optText("answer"), it.optText("created_at"))
+            FollowUpItem(it.optLong("id"), it.optText("content"), it.optText("answer"), it.optText("created_at"), it.optText("revision"))
         },
         followUpLimit = o.optInt("follow_up_limit"),
         nextUnreadId = o.optLong("next_unread_id"),
+        answerRevision = o.optText("answer_revision"),
     )
 
     suspend fun listQuestions(server: String, token: String, f: QuestionListFilter): QuestionPage {
@@ -796,26 +856,36 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
         )
     }
 
-    suspend fun getQuestion(server: String, token: String, id: Long): QuestionDetail =
-        parseQuestionDetail(getJson(server, token, "/api/v1/client/questions/$id"))
-
-    suspend fun answerQuestion(server: String, token: String, id: Long, answer: String, image: UploadImage?): Pair<String, QuestionDetail> {
-        val path = "/api/v1/client/questions/$id/answer"
-        val raw = if (image != null) {
-            send(server, token, "POST", path, multipart = multipart(mapOf("answer" to answer), image))
-        } else {
-            send(server, token, "POST", path, json = JSONObject().put("answer", answer))
-        }
-        val o = jsonOf(raw)
-        return o.optText("message") to parseQuestionDetail(o.optJSONObject("question") ?: JSONObject())
+    suspend fun getQuestion(server: String, token: String, id: Long): QuestionDetail {
+        val detail = parseQuestionDetail(getJson(server, token, "/api/v1/client/questions/$id"))
+        rememberQuestionRevisions(server, token, detail)
+        return detail
     }
 
-    suspend fun answerFollowUp(server: String, token: String, questionId: Long, followUpId: Long, answer: String): Pair<String, QuestionDetail> {
+    suspend fun answerQuestion(server: String, token: String, id: Long, answer: String, image: UploadImage?, force: Boolean = false): Pair<String, QuestionDetail> {
+        val path = "/api/v1/client/questions/$id/answer"
+        val rev = ensureEditRevision(server, token, "answer:$id") { getQuestion(server, token, id) }
+        val raw = if (image != null) {
+            send(server, token, "POST", path, multipart = multipart(mapOf("answer" to answer), image), editRevision = rev, editForce = force)
+        } else {
+            send(server, token, "POST", path, json = JSONObject().put("answer", answer), editRevision = rev, editForce = force)
+        }
+        val o = jsonOf(raw)
+        val detail = parseQuestionDetail(o.optJSONObject("question") ?: JSONObject())
+        rememberQuestionRevisions(server, token, detail)
+        return o.optText("message") to detail
+    }
+
+    suspend fun answerFollowUp(server: String, token: String, questionId: Long, followUpId: Long, answer: String, force: Boolean = false): Pair<String, QuestionDetail> {
+        val rev = ensureEditRevision(server, token, "followup:$questionId:$followUpId") { getQuestion(server, token, questionId) }
         val o = postJson(
             server, token, "/api/v1/client/questions/$questionId/follow-ups/$followUpId/answer",
             JSONObject().put("answer", answer),
+            editRevision = rev, editForce = force,
         )
-        return o.optText("message") to parseQuestionDetail(o.optJSONObject("question") ?: JSONObject())
+        val detail = parseQuestionDetail(o.optJSONObject("question") ?: JSONObject())
+        rememberQuestionRevisions(server, token, detail)
+        return o.optText("message") to detail
     }
 
     private suspend fun action(server: String, token: String, path: String, payload: JSONObject? = null): ActionResult {
@@ -947,6 +1017,7 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
         canPublish = o.optBoolean("can_publish"), canClose = o.optBoolean("can_close"),
         canDelete = o.optBoolean("can_delete"), maxOptionLen = o.optInt("max_option_len"),
         maxCustomLen = o.optInt("max_custom_len"),
+        revision = o.optText("revision"),
     )
 
     suspend fun listVotes(server: String, token: String, status: String = "", cursor: String = "", limit: Int = 30): VoteListPage {
@@ -960,20 +1031,30 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
         )
     }
 
+    private fun rememberVoteRevision(server: String, token: String, d: VoteDetail): VoteDetail {
+        val id = if (d.vote.id > 0) d.vote.id else 0L
+        if (id > 0) rememberEditRevision(server, token, "vote:$id", d.revision)
+        return d
+    }
+
     suspend fun getVote(server: String, token: String, id: Long): VoteDetail =
-        parseVoteDetail(getJson(server, token, "/api/v1/client/votes/$id"))
+        rememberVoteRevision(server, token, parseVoteDetail(getJson(server, token, "/api/v1/client/votes/$id")))
 
     suspend fun createVote(server: String, token: String, payload: JSONObject): VoteDetail =
-        parseVoteDetail(postJson(server, token, "/api/v1/client/votes", payload))
+        rememberVoteRevision(server, token, parseVoteDetail(postJson(server, token, "/api/v1/client/votes", payload)))
 
-    suspend fun updateVote(server: String, token: String, id: Long, payload: JSONObject): VoteDetail =
-        parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id", payload))
+    suspend fun updateVote(server: String, token: String, id: Long, payload: JSONObject, force: Boolean = false): VoteDetail {
+        val rev = ensureEditRevision(server, token, "vote:$id") { getVote(server, token, id) }
+        val detail = parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id", payload, editRevision = rev, editForce = force))
+        if (detail.vote.id <= 0) rememberEditRevision(server, token, "vote:$id", detail.revision)
+        return rememberVoteRevision(server, token, detail)
+    }
 
     suspend fun publishVote(server: String, token: String, id: Long): VoteDetail =
-        parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id/publish"))
+        rememberVoteRevision(server, token, parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id/publish")))
 
     suspend fun closeVote(server: String, token: String, id: Long): VoteDetail =
-        parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id/close"))
+        rememberVoteRevision(server, token, parseVoteDetail(postJson(server, token, "/api/v1/client/votes/$id/close")))
 
     suspend fun deleteVote(server: String, token: String, id: Long) {
         action(server, token, "/api/v1/client/votes/$id/delete")
@@ -1123,14 +1204,26 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
             themes = o.arr("themes").mapObjects { ThemeOption(it.optText("slug"), it.optText("name"), it.optText("swatch")) },
             clientKeyPolicy = KeyPolicy(policy.optInt("lifetime_days"), policy.optInt("max_active")),
             serverTime = o.optText("server_time"),
+            revision = o.optText("revision"),
         )
     }
 
-    suspend fun getSettings(server: String, token: String): ClientSettings =
-        parseSettings(getJson(server, token, "/api/v1/client/settings"))
+    suspend fun getSettings(server: String, token: String): ClientSettings {
+        val data = parseSettings(getJson(server, token, "/api/v1/client/settings"))
+        rememberEditRevision(server, token, "settings", data.revision)
+        return data
+    }
 
-    suspend fun updateProfile(server: String, token: String, payload: JSONObject): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/profile", payload)
+    private suspend fun settingsPost(server: String, token: String, path: String, payload: JSONObject, force: Boolean = false): JSONObject {
+        val rev = ensureEditRevision(server, token, "settings") { getSettings(server, token) }
+        val o = postJson(server, token, path, payload, editRevision = rev, editForce = force)
+        val next = o.optText("revision")
+        if (next.isNotBlank()) rememberEditRevision(server, token, "settings", next)
+        return o
+    }
+
+    suspend fun updateProfile(server: String, token: String, payload: JSONObject, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/profile", payload, force)
 
     suspend fun changePassword(server: String, token: String, oldPassword: String, newPassword: String, code: String) {
         postJson(server, token, "/api/v1/client/settings/password", JSONObject().apply {
@@ -1138,39 +1231,39 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
         })
     }
 
-    suspend fun updateTheme(server: String, token: String, slug: String): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/theme", JSONObject().put("theme", slug))
+    suspend fun updateTheme(server: String, token: String, slug: String, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/theme", JSONObject().put("theme", slug), force)
 
-    suspend fun updateChatSettings(server: String, token: String, maxMessages: Int, dailyLimit: Int): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/chat", JSONObject().apply {
+    suspend fun updateChatSettings(server: String, token: String, maxMessages: Int, dailyLimit: Int, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/chat", JSONObject().apply {
             put("chat_max_messages", maxMessages); put("chat_daily_limit", dailyLimit)
-        })
+        }, force)
 
-    suspend fun updateFeature(server: String, token: String, payload: JSONObject): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/features/update", payload)
+    suspend fun updateFeature(server: String, token: String, payload: JSONObject, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/features/update", payload, force)
 
     suspend fun resetFeatureQuota(server: String, token: String, feature: String): JSONObject =
         postJson(server, token, "/api/v1/client/settings/features/reset-quota", JSONObject().put("feature", feature))
 
-    suspend fun updatePagePassword(server: String, token: String, password: String): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/security/page-password", JSONObject().put("password", password))
+    suspend fun updatePagePassword(server: String, token: String, password: String, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/security/page-password", JSONObject().put("password", password), force)
 
-    suspend fun updateAskPassword(server: String, token: String, password: String): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/security/ask-password", JSONObject().put("password", password))
+    suspend fun updateAskPassword(server: String, token: String, password: String, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/security/ask-password", JSONObject().put("password", password), force)
 
-    suspend fun updateHarassment(server: String, token: String, registerOnly: Boolean): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/security/harassment", JSONObject().put("register_only", registerOnly))
+    suspend fun updateHarassment(server: String, token: String, registerOnly: Boolean, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/security/harassment", JSONObject().put("register_only", registerOnly), force)
 
-    suspend fun updateBlockWords(server: String, token: String, words: String): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/security/block-words", JSONObject().put("block_words", words))
+    suspend fun updateBlockWords(server: String, token: String, words: String, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/security/block-words", JSONObject().put("block_words", words), force)
 
-    suspend fun updateModerationStrictness(server: String, token: String, strictness: String): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/security/moderation-strictness", JSONObject().put("strictness", strictness))
+    suspend fun updateModerationStrictness(server: String, token: String, strictness: String, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/security/moderation-strictness", JSONObject().put("strictness", strictness), force)
 
-    suspend fun updateTags(server: String, token: String, tags: String, showInHome: Boolean): JSONObject =
-        postJson(server, token, "/api/v1/client/settings/tags", JSONObject().apply {
+    suspend fun updateTags(server: String, token: String, tags: String, showInHome: Boolean, force: Boolean = false): JSONObject =
+        settingsPost(server, token, "/api/v1/client/settings/tags", JSONObject().apply {
             put("tags", tags); put("show_in_home", showInHome)
-        })
+        }, force)
 
     suspend fun listClientKeys(server: String, token: String): ClientKeysPage {
         val o = getJson(server, token, "/api/v1/client/client-keys")
@@ -1205,6 +1298,8 @@ class ClientApi(private val userAgent: String, sharedHttp: OkHttpClient? = null)
     suspend fun revokeAllClientKeys(server: String, token: String, password: String, code: String) {
         postJson(server, token, "/api/v1/client/client-keys/revoke-all", JSONObject().apply {
             put("password", password); put("code", code)
+            // 这是「撤销其他设备」入口：明确让服务端保留当前调用密钥，不能把本机踢下线。
+            put("keep_current", true)
         })
     }
 
