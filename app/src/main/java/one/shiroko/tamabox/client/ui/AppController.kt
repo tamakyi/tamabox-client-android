@@ -2972,7 +2972,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     // ── 访客模式入口（其他箱主 / 未登录箱主，不需要设备密钥） ──────────────
 
     fun openVisitorBox(server: String, domain: String) {
-        val cleanDomain = domain.trim().trimStart('@').lowercase()
+        // domain 在服务端区分大小写（实际用户存在 Lanius 这类大小写混合的 domain），
+        // 访客请求必须保留原始大小写；大小写归一化只用于已登录站点的匹配。
+        val cleanDomain = domain.trim().trimStart('@')
         if (cleanDomain.isBlank()) { toast("提问箱地址无效"); return }
         statusMessage = ""
         visitor.clearAskFlow()
@@ -2980,7 +2982,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     }
 
     fun openVisitorQuestion(server: String, domain: String, id: Long, token: String = "") {
-        val cleanDomain = domain.trim().trimStart('@').lowercase()
+        val cleanDomain = domain.trim().trimStart('@')
         if (cleanDomain.isBlank() || id <= 0) { toast("提问链接无效"); return }
         statusMessage = ""
         navigate(Screen.VisitorQuestion(server.trim().trimEnd('/'), cleanDomain, id, token.trim()))

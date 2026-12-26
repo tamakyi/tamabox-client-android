@@ -59,6 +59,12 @@ internal fun visitorLinkFor(rawUrl: String): VisitorLinkTarget? {
     if (uri.host.isNullOrBlank() || uri.userInfo != null) return null
     val link = parseBoxLink(trimmed)
     if (link.domain.isNotBlank()) {
+        // 箱主 domain 在服务端是按原样、区分大小写存储和查询的（例如 Lanius），
+        // 这里必须保留链接中的大小写；parseBoxLink 的 lowercased domain 只用于登录站点匹配。
+        val rawDomain = uri.path.orEmpty()
+            .split('/')
+            .filter { it.isNotEmpty() }
+            .let { segments -> if (segments.size >= 2 && segments[0] == "_") segments[1].trim() else "" }
         val token = uri.rawQuery.orEmpty()
             .split('&')
             .firstOrNull { it.startsWith("t=") }
@@ -67,7 +73,7 @@ internal fun visitorLinkFor(rawUrl: String): VisitorLinkTarget? {
             .orEmpty()
         return VisitorLinkTarget(
             server = "$scheme://${uri.rawAuthority}",
-            domain = link.domain,
+            domain = rawDomain.ifBlank { link.domain },
             questionId = link.questionId,
             questionToken = token,
         )

@@ -71,7 +71,8 @@ class DeepLinkTest {
         val q = visitorLinkFor("https://box.example.com/_/Alice/42?t=tok_secret&from=x")
         assertNotNull(q)
         assertEquals("https://box.example.com", q?.server)
-        assertEquals("alice", q?.domain)
+        // 服务端 domain 区分大小写：访客目标必须保留原始大小写（匹配已登录站点时才忽略大小写）。
+        assertEquals("Alice", q?.domain)
         assertEquals(42L, q?.questionId)
         assertEquals("tok_secret", q?.questionToken)
 
@@ -80,6 +81,11 @@ class DeepLinkTest {
         assertEquals("bob", box?.domain)
         assertNull(box?.questionId)
         assertEquals("", box?.questionToken)
+
+        val mixedCase = visitorLinkFor("https://box.shiroko.one/_/Lanius/12?t=tok")
+        assertEquals("Lanius", mixedCase?.domain)
+        assertEquals(12L, mixedCase?.questionId)
+        assertEquals("tok", mixedCase?.questionToken)
 
         val vote = visitorLinkFor("https://box.example.com/vote/tok123")
         assertEquals("https://box.example.com", vote?.server)
