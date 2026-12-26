@@ -223,6 +223,9 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         controller.setAppInForeground(true)
+        // 启动或从后台回到前台时静默检查更新；24 小时缓存会避免频繁请求。
+        // 这里不依赖「已打开某个箱主站点」的成功加载，访客模式/未登录状态也会检查。
+        controller.maybeCheckUpdateSilently()
         if (backgroundAt > 0L) {
             val away = SystemClock.elapsedRealtime() - backgroundAt
             backgroundAt = 0L

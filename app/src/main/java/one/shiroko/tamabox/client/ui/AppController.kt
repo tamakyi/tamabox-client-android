@@ -68,6 +68,8 @@ import one.shiroko.tamabox.client.core.selectProfileForLink
 import one.shiroko.tamabox.client.core.UpdateManager
 import one.shiroko.tamabox.client.core.UpdateSnapshot
 import one.shiroko.tamabox.client.core.UpdateSpec
+import one.shiroko.tamabox.client.core.encodeUpdateNotice
+import one.shiroko.tamabox.client.core.parseUpdateNotice
 import one.shiroko.tamabox.client.core.UploadImage
 import one.shiroko.tamabox.client.core.VersionStatus
 import one.shiroko.tamabox.client.core.VisitorLinkTarget
@@ -3240,55 +3242,26 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         else -> "当前已是最新版本（${st.current}）。"
     }
 
-    private fun saveUpdateNotice(st: VersionStatus) {
-        val o = JSONObject().apply {
-            put("checked_at", System.currentTimeMillis())
-            put("current", st.current)
-            put("latest", st.latest)
-            put("min", st.min)
-            put("update_available", st.updateAvailable)
-            put("unsupported", st.unsupported)
-            put("download_url", st.downloadUrl)
-            put("checksum_url", st.checksumUrl)
-        }
-        Prefs.setUpdateNoticeState(context, o.toString())
+    private fun saveUpdateNotice(st: VersionStatus, server: String) {
+        Prefs.setUpdateNoticeState(context, encodeUpdateNotice(st, server, System.currentTimeMillis()))
     }
 
-    private fun cachedUpdateStatus(): VersionStatus? {
-        val raw = Prefs.updateNoticeState(context)
-        if (raw.isBlank()) return null
-        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        return VersionStatus(
-            current = o.optString("current", ClientInfo.versionName()),
-            latest = o.optString("latest", ""),
-            min = o.optString("min", ""),
-            updateAvailable = o.optBoolean("update_available", false),
-            unsupported = o.optBoolean("unsupported", false),
-            downloadUrl = o.optString("download_url", ""),
-            checksumUrl = o.optString("checksum_url", ""),
-        )
-    }
-
-    private fun cachedUpdateCheckedAt(): Long {
-        val raw = Prefs.updateNoticeState(context)
-        if (raw.isBlank()) return 0L
-        return runCatching { JSONObject(raw).optLong("checked_at", 0L) }.getOrDefault(0L)
-    }
-
-    /** 启动后静默检查更新：24 小时内复用缓存；有更新时“我的”页显示角标，不打断用户。 */
-    private fun maybeCheckUpdateSilently() {
+    /**
+     * 启动/回到前台时静默检查更新：24 小时内且版本与站点都没变才复用缓存；
+     * 升级安装后旧缓存里的 current 与当前版本不一致会立即失效并重新检查。
+     * 有更新时“我的”页显示角标，不打断用户。
+     */
+    fun maybeCheckUpdateSilently() {
+        val server = app.profiles.active()?.server?.trim().orEmpty()
         val now = System.currentTimeMillis()
-        val checkedAt = cachedUpdateCheckedAt()
-        if (checkedAt > 0L && now >= checkedAt && now - checkedAt < 24L * 60 * 60 * 1000) {
-            cachedUpdateStatus()?.let {
-                updateStatus = it
-                if (updateMessage.isBlank()) updateMessage = updateMessageFor(it)
-            }
+        val cached = parseUpdateNotice(Prefs.updateNoticeState(context), ClientInfo.versionName(), server)
+        if (cached != null && now >= cached.checkedAt && now - cached.checkedAt < 24L * 60 * 60 * 1000) {
+            updateStatus = cached.status
+            if (updateMessage.isBlank()) updateMessage = updateMessageFor(cached.status)
             return
         }
         if (silentUpdateJob?.isActive == true || busy || updateBusy) return
         val seq = ++updateCheckSeq
-        val server = app.profiles.active()?.server.orEmpty()
         silentUpdateJob = scope.launch {
             val res = runCatching {
                 withContext(Dispatchers.IO) { app.api.fetchVersionStatus(server) }
@@ -3299,7 +3272,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 if (updateMessage.isBlank() || updateMessage.startsWith("正在检查更新")) {
                     updateMessage = updateMessageFor(st)
                 }
-                saveUpdateNotice(st)
+                saveUpdateNotice(st, server)
             }
             // 静默检查失败不弹 Toast、不覆盖已有提示。
         }
@@ -3323,7 +3296,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 downloadedApk = null
                 downloadedApkVerified = false
                 updateMessage = updateMessageFor(st)
-                saveUpdateNotice(st)
+                saveUpdateNotice(st, server)
             }.onFailure { e ->
                 updateMessage = "检查更新失败：${e.message ?: "网络错误"}"
             }
