@@ -7,6 +7,10 @@ internal data class CachedUpdateNotice(
     val checkedAt: Long,
 )
 
+/** 检测到任何可用更新或站点已宣告当前版本不再受支持时，都必须先更新才能继续使用客户端。 */
+internal val VersionStatus.requiresUpdate: Boolean
+    get() = updateAvailable || unsupported
+
 /**
  * 保存最近一次版本检查结果。必须同时记录「当时运行的客户端版本」和「当时查询的站点」：
  * 客户端升级后旧结果里的 update_available 属于旧版本，继续复用会一直显示“发现新版本”；

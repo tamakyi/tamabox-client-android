@@ -1,6 +1,7 @@
 package one.shiroko.tamabox.client.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -70,6 +71,7 @@ import one.shiroko.tamabox.client.core.UpdateSnapshot
 import one.shiroko.tamabox.client.core.UpdateSpec
 import one.shiroko.tamabox.client.core.encodeUpdateNotice
 import one.shiroko.tamabox.client.core.parseUpdateNotice
+import one.shiroko.tamabox.client.core.requiresUpdate
 import one.shiroko.tamabox.client.core.UploadImage
 import one.shiroko.tamabox.client.core.VersionStatus
 import one.shiroko.tamabox.client.core.VisitorLinkTarget
@@ -177,6 +179,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         private set
     var updateStatus by mutableStateOf<VersionStatus?>(null)
         private set
+    /** 检测到更新或当前版本已不受支持时为 true：整个主界面被强制更新页覆盖，只能更新或退出。 */
+    val forceUpdateRequired: Boolean
+        get() = updateStatus?.requiresUpdate == true
     var updateMessage by mutableStateOf("")
         private set
     var updateSnapshot by mutableStateOf<UpdateSnapshot?>(null)
@@ -3306,7 +3311,7 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     fun downloadUpdate() {
         if (updateBusy) return
         val st = updateStatus ?: return
-        if (!st.updateAvailable || st.downloadUrl.isEmpty()) return
+        if (!st.requiresUpdate || st.downloadUrl.isEmpty()) return
         if (!isTrustedChecksumUrl(st.checksumUrl)) {
             // 没有可信校验源时禁止自动下载/安装，只能引导用户去浏览器手动下载。
             updateReady = false
@@ -3322,7 +3327,11 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             downloadedApk = null
             downloadedApkVerified = false
             updateMessage = "正在准备下载…"
-            val spec = UpdateSpec(version = st.latest, downloadUrl = st.downloadUrl, checksumUrl = st.checksumUrl)
+            val spec = UpdateSpec(
+                version = st.latest.ifBlank { st.min },
+                downloadUrl = st.downloadUrl,
+                checksumUrl = st.checksumUrl,
+            )
             val res = withContext(Dispatchers.IO) {
                 updateManager.download(spec) { snap ->
                     mainHandler.post {
@@ -3364,8 +3373,14 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     /** 没有可信校验信息（或用户主动想手动安装）时，用浏览器打开官方下载地址。 */
     fun openUpdateDownloadPage() {
         val st = updateStatus ?: return
-        if (!st.updateAvailable || st.downloadUrl.isEmpty()) return
+        if (!st.requiresUpdate || st.downloadUrl.isEmpty()) return
         openExternal(Uri.parse(st.downloadUrl))
+    }
+
+    /** 强制更新页的「退出应用」：停止后台监听并结束任务，不留下旧版本继续运行。 */
+    fun exitApp() {
+        runCatching { NotificationService.stop(context) }
+        (context as? Activity)?.finishAndRemoveTask()
     }
 
     fun installUpdate() {

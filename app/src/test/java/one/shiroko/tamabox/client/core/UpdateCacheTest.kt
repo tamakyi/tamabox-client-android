@@ -59,4 +59,12 @@ class UpdateCacheTest {
         assertNotNull(cached)
         assertEquals(999L, cached?.checkedAt)
     }
+
+    @Test
+    fun anyAvailableUpdateOrUnsupportedVersionRequiresUpdate() {
+        assertTrue(status.requiresUpdate)
+        assertTrue(status.copy(updateAvailable = false, unsupported = true).requiresUpdate)
+        assertTrue(status.copy(updateAvailable = true, unsupported = true).requiresUpdate)
+        assertFalse(status.copy(updateAvailable = false, unsupported = false).requiresUpdate)
+    }
 }

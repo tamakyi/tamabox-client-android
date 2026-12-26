@@ -40,6 +40,7 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -88,6 +89,7 @@ fun TamaBoxApp(controller: AppController) {
         }
     }
     val s = controller.screen
+    val forceUpdate = controller.forceUpdateRequired
     val canGoBack = when (s) {
         is Screen.Onboarding -> false
         is Screen.Scan -> true
@@ -97,12 +99,14 @@ fun TamaBoxApp(controller: AppController) {
         is Screen.Main -> controller.tab != TAB_QUESTIONS || controller.questionSelectionMode
         else -> true
     }
-    BackHandler(enabled = canGoBack && !controller.locked) {
+    BackHandler(enabled = canGoBack && !controller.locked && !forceUpdate) {
         if (s is Screen.Scan) controller.cancelScan()
         else if (s is Screen.ShareAsk) controller.cancelShareAsk()
         else if (s is Screen.QrScanner) controller.closeQrScanner()
         else controller.goBack()
     }
+    // 强制更新时返回键同样无效：只能更新，或使用页面上的「退出应用」。
+    BackHandler(enabled = forceUpdate) { }
     CompositionLocalProvider(
         LocalExternalLinkHandler provides { url -> controller.openExternal(Uri.parse(url)) },
     ) {
@@ -135,26 +139,150 @@ fun TamaBoxApp(controller: AppController) {
             if (controller.locked) {
                 LockScreen(controller)
             }
-            if (!controller.locked) ImageViewerHost()
-            controller.editConflictPrompt?.let { prompt ->
-                AlertDialog(
-                    onDismissRequest = { controller.dismissEditConflict() },
-                    title = { Text(prompt.title) },
-                    text = { Text(prompt.message) },
-                    confirmButton = {
-                        TextButton(onClick = { controller.resolveConflictOverwrite() }) {
-                            Text("用我的修改覆盖")
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { controller.resolveConflictLoadLatest() }) {
-                            Text("放弃并加载最新")
-                        }
-                    },
-                )
+            if (forceUpdate) {
+                ForceUpdateScreen(controller)
+            } else {
+                if (!controller.locked) ImageViewerHost()
+                controller.editConflictPrompt?.let { prompt ->
+                    AlertDialog(
+                        onDismissRequest = { controller.dismissEditConflict() },
+                        title = { Text(prompt.title) },
+                        text = { Text(prompt.message) },
+                        confirmButton = {
+                            TextButton(onClick = { controller.resolveConflictOverwrite() }) {
+                                Text("用我的修改覆盖")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { controller.resolveConflictLoadLatest() }) {
+                                Text("放弃并加载最新")
+                            }
+                        },
+                    )
+                }
             }
         }
     }
+    }
+}
+
+/**
+ * 强制更新页：检测到新版本（或站点宣告当前版本不再受支持）时覆盖整个应用，
+ * 只能下载/安装更新或退出；返回键与底层界面触摸均被拦截。
+ */
+@Composable
+private fun ForceUpdateScreen(c: AppController) {
+    val st = c.updateStatus ?: return
+    val target = st.latest.ifBlank { st.min }
+    val snap = c.updateSnapshot
+    val title = when {
+        st.unsupported && st.updateAvailable -> "当前版本已不再受支持"
+        st.unsupported -> "当前版本已不再受支持"
+        else -> "发现新版本"
+    }
+    val message = when {
+        st.unsupported && st.updateAvailable ->
+            "当前版本 ${st.current} 已不再受支持。请更新到 $target 后继续使用。"
+        st.unsupported ->
+            "当前版本 ${st.current} 已不再受支持。请更新到 ${target.ifBlank { "最新版本" }} 后继续使用。"
+        else ->
+            "当前版本 ${st.current} 存在已知问题，请更新到 $target 后继续使用。"
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Spacer(Modifier.height(24.dp))
+            Box(
+                modifier = Modifier
+                    .size(68.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    AppIcons.Info,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(34.dp),
+                )
+            }
+            Text("需要更新", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+            Text(
+                message,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
+            TCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column {
+                        Text("当前版本", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(st.current.ifBlank { ClientInfo.versionName() }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text("需要更新到", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(target.ifBlank { "最新版本" }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                if (c.updateBusy && snap != null) {
+                    if (snap.percent in 0..100) {
+                        LinearProgressIndicator(progress = { snap.percent / 100f }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                if (c.updateMessage.isNotBlank()) {
+                    Text(c.updateMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (c.updateReady) {
+                Button(
+                    onClick = { c.installUpdate() },
+                    enabled = !c.updateBusy,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                ) { Text("安装更新") }
+            } else if (st.downloadUrl.isNotBlank()) {
+                Button(
+                    onClick = { c.downloadUpdate() },
+                    enabled = !c.updateBusy,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                ) {
+                    Text(if (c.updateBusy) "正在准备更新…" else "立即更新到 $target")
+                }
+            }
+            OutlinedButton(
+                onClick = { c.exitApp() },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            ) { Text("退出应用") }
+            TextButton(
+                onClick = { c.checkUpdate() },
+                enabled = !c.busy && !c.updateBusy,
+            ) { Text("重新检查更新") }
+            Text(
+                "必须先更新到最新版本才能继续使用。如已下载但尚未安装，请点击「安装更新」；如已安装，请重新打开应用。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
     }
 }
 
