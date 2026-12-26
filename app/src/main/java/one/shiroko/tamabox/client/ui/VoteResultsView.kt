@@ -38,6 +38,9 @@ fun VoteResultsView(c: AppController, res: JSONObject) {
     val results = res.optJSONObject("results")
     val total = res.optLong("total", 0)
     val vote = res.optJSONObject("vote")
+    // 访客投票结果出于隐私只返回文本回答的条数、不返回原文；此时不能提示“见下方原文”。
+    val hasRawTextReplies = res.optBoolean("text_reply_paged", false) ||
+        (res.optJSONObject("text_replies")?.length() ?: 0) > 0
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TCard {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -158,7 +161,12 @@ fun VoteResultsView(c: AppController, res: JSONObject) {
                         val avgRank = stat.optDouble("avg_rank", 0.0)
                         if (avgRank > 0) ResultText("平均排名 ${"%.2f".format(avgRank)}")
                         val textCount = stat.optLong("text_count", 0)
-                        if (textCount > 0) ResultText("文本回答 $textCount 条（见下方原文）")
+                        if (textCount > 0) {
+                            ResultText(
+                                if (hasRawTextReplies) "文本回答 $textCount 条（见下方原文）"
+                                else "文本回答 $textCount 条（原文不公开展示）",
+                            )
+                        }
                     }
                 }
             }

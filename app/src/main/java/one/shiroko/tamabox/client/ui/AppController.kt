@@ -70,9 +70,11 @@ import one.shiroko.tamabox.client.core.UpdateSnapshot
 import one.shiroko.tamabox.client.core.UpdateSpec
 import one.shiroko.tamabox.client.core.UploadImage
 import one.shiroko.tamabox.client.core.VersionStatus
+import one.shiroko.tamabox.client.core.VisitorLinkTarget
 import one.shiroko.tamabox.client.core.VoteDetail
 import one.shiroko.tamabox.client.core.VoteResultsFormatter
 import one.shiroko.tamabox.client.core.VoteSummary
+import one.shiroko.tamabox.client.core.visitorLinkFor
 import one.shiroko.tamabox.client.core.optText
 import one.shiroko.tamabox.client.service.NotificationService
 import one.shiroko.tamabox.client.service.Notifications
@@ -109,6 +111,15 @@ sealed interface Screen {
     data class Scan(val server: String) : Screen
     data class ShareAsk(val text: String, val imageUri: Uri?, val imageName: String) : Screen
     data object QrScanner : Screen
+    /** 访客模式：查看别人的提问箱（不需要也不使用设备密钥）。 */
+    data class VisitorBox(val server: String, val domain: String) : Screen
+    data class VisitorQuestion(
+        val server: String,
+        val domain: String,
+        val id: Long,
+        val token: String = "",
+    ) : Screen
+    data class VisitorVote(val server: String, val token: String) : Screen
 }
 
 enum class QuestionBatchOperation {
@@ -138,6 +149,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val backStack = ArrayDeque<Screen>()
+    /** 访客模式控制器（独立于箱主设备密钥）。 */
+    val visitor = VisitorController(context, app.visitorApi)
 
     // ── 通用状态 ────────────────────────────────────────────────────
     var screen by mutableStateOf<Screen>(
@@ -1068,6 +1081,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         return UploadImage(name, mime, bytes)
     }
 
+    /** 访客提问同样复用箱主回答的图片压缩逻辑（≤1600px JPEG85），避免原图直传。 */
+    fun readUploadImage(uri: Uri): UploadImage = readImage(uri)
+
     /** 边读边限制大小，避免选择超大文件时先 readBytes() 占用大量内存。 */
     private fun readLimitedBytes(uri: Uri, maxBytes: Long): ByteArray {
         val input = context.contentResolver.openInputStream(uri)
@@ -1611,14 +1627,15 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                             if (!isCurrent(key)) return@launch
                             result.onSuccess { matched ->
                                 if (matched != null) openVote(matched.id)
-                                else toast("未找到该投票（可能不属于当前站点）")
+                                else openVisitorVote(key.server, token)
                             }.onFailure { e ->
                                 if (e is KeyInvalidException) handleKeyInvalid(key)
                                 else toast("查找投票失败：${e.message ?: "网络错误"}")
                             }
                         }
                     } else {
-                        toast("未找到该投票（可能不属于当前站点）")
+                        // 不属于当前登录箱主：按公开投票访客模式打开（可能是同站其他箱主的投票）。
+                        openVisitorVote(key.server, token)
                     }
                 }
             } catch (e: CancellationException) {
@@ -2881,15 +2898,18 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             return
         }
         val link = parseBoxLink(safe)
+        // 访客模式目标（另一箱主 / 未在本机登录的箱主）：无需设备密钥即可原生查看/提问/投票。
+        val visitorTarget = visitorLinkFor(safe)
         val list = app.profiles.profiles()
         val sameOrigin = list.filter { sameServerOrigin(it.server, safe) }
         if (sameOrigin.isEmpty()) {
-            showLinkSiteNotLogged(target.host.orEmpty(), link.domain)
+            openVisitorOrBrowser(safe, visitorTarget)
             return
         }
         if (link.domain.isBlank()) {
             // /vote/{token} 等没有 domain 的链接维持旧行为：同源第一个站点。
-            openMatchedProfileLink(sameOrigin.first(), link)
+            if (link.voteToken.isNotBlank()) openMatchedProfileLink(sameOrigin.first(), link)
+            else openVisitorOrBrowser(safe, visitorTarget)
             return
         }
         val knownMatch = selectProfileForLink(list, safe) { profileDomains[it.id] ?: boxDomainOfProfile(it) }
@@ -2899,10 +2919,10 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
         if (sameOrigin.none { profileDomains[it.id].isNullOrBlank() }) {
             // 所有同源站点的 domain 都已知且都不匹配：绝不回退打开其他箱主。
-            showLinkSiteNotLogged(target.host.orEmpty(), link.domain)
+            openVisitorOrBrowser(safe, visitorTarget)
             return
         }
-        // 同源候选的 domain 尚未知：拉取 profile 确认后再路由；仍无法确认则提示未登录。
+        // 同源候选的 domain 尚未知：拉取 profile 确认后再路由；仍无法确认则按访客模式打开。
         scope.launch {
             withContext(Dispatchers.IO) {
                 for (candidate in sameOrigin) {
@@ -2918,23 +2938,83 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             }
             val match = selectProfileForLink(list, safe) { profileDomains[it.id] ?: boxDomainOfProfile(it) }
             if (match == null) {
-                showLinkSiteNotLogged(target.host.orEmpty(), link.domain)
+                openVisitorOrBrowser(safe, visitorTarget)
             } else {
                 openMatchedProfileLink(match, link)
             }
         }
     }
 
-    private fun showLinkSiteNotLogged(host: String, domain: String) {
-        val msg = if (domain.isNotBlank()) {
-            "提问箱「$domain」尚未在本客户端登录，或密钥已失效，请先在站点添加对应账号的密钥。"
-        } else {
-            "链接对应的站点（$host）尚未在客户端登录，请先登录该站点。"
+    /**
+     * 未匹配到本机箱主设备密钥的链接：进入原生访客模式。
+     * 只有非提问箱/投票的外部链接或不可用于访客 API 的站点地址才交给外部浏览器（显式指定浏览器包名，避免被 App Links 再路由回本应用）。
+     */
+    private fun openVisitorOrBrowser(rawUrl: String, target: VisitorLinkTarget?) {
+        if (target == null) {
+            if (!openInExternalBrowser(context, rawUrl)) toast("无法打开外部浏览器")
+            return
         }
-        statusMessage = msg
-        toast(msg)
-        backStack.clear()
-        screen = Screen.Onboarding
+        val server = runCatching { KeyFiles.validateServerUrl(target.server) }.getOrNull()
+        if (server == null) {
+            if (!openInExternalBrowser(context, rawUrl)) toast("无法打开外部浏览器")
+            return
+        }
+        when {
+            target.voteToken.isNotBlank() -> openVisitorVote(server, target.voteToken)
+            target.questionId != null -> openVisitorQuestion(
+                server, target.domain, target.questionId, target.questionToken,
+            )
+            target.domain.isNotBlank() -> openVisitorBox(server, target.domain)
+            else -> if (!openInExternalBrowser(context, rawUrl)) toast("无法打开外部浏览器")
+        }
+    }
+
+    // ── 访客模式入口（其他箱主 / 未登录箱主，不需要设备密钥） ──────────────
+
+    fun openVisitorBox(server: String, domain: String) {
+        val cleanDomain = domain.trim().trimStart('@').lowercase()
+        if (cleanDomain.isBlank()) { toast("提问箱地址无效"); return }
+        statusMessage = ""
+        visitor.clearAskFlow()
+        navigate(Screen.VisitorBox(server.trim().trimEnd('/'), cleanDomain))
+    }
+
+    fun openVisitorQuestion(server: String, domain: String, id: Long, token: String = "") {
+        val cleanDomain = domain.trim().trimStart('@').lowercase()
+        if (cleanDomain.isBlank() || id <= 0) { toast("提问链接无效"); return }
+        statusMessage = ""
+        navigate(Screen.VisitorQuestion(server.trim().trimEnd('/'), cleanDomain, id, token.trim()))
+    }
+
+    fun openVisitorVote(server: String, token: String) {
+        val cleanToken = token.trim()
+        if (cleanToken.isBlank()) { toast("投票链接无效"); return }
+        statusMessage = ""
+        navigate(Screen.VisitorVote(server.trim().trimEnd('/'), cleanToken))
+    }
+
+    /**
+     * 探索页/投票入口：同站点且正好是本机已登录箱主的提问箱，仍走箱主模式；
+     * 其他箱主一律原生访客模式（不再跳系统浏览器，避免 App Links 再路由回客户端）。
+     */
+    fun openBoxFromApp(server: String, domain: String) {
+        val linkUrl = server.trim().trimEnd('/') + "/_/" + domain.trim().trimStart('@')
+        val match = selectProfileForLink(app.profiles.profiles(), linkUrl) {
+            profileDomains[it.id] ?: boxDomainOfProfile(it)
+        }
+        if (match != null) openMatchedProfileLink(match, BoxLinkTarget(domain = domain.trim().trimStart('@').lowercase()))
+        else openVisitorBox(server, domain)
+    }
+
+    fun openVoteFromApp(server: String, linkTokenOrUrl: String) {
+        val raw = linkTokenOrUrl.trim()
+        if (raw.isBlank()) return
+        val token = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
+            visitorLinkFor(raw)?.voteToken.orEmpty()
+        } else {
+            raw.trim('/').substringAfterLast('/')
+        }
+        if (token.isNotBlank()) openVisitorVote(server, token)
     }
 
     private fun openMatchedProfileLink(match: KeyFile, link: BoxLinkTarget) {
@@ -3409,5 +3489,6 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
 
     fun dispose() {
         scope.cancel()
+        visitor.dispose()
     }
 }

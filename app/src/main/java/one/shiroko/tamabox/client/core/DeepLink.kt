@@ -33,6 +33,51 @@ internal fun parseBoxLinkSegments(rawSegments: List<String>): BoxLinkTarget {
     return BoxLinkTarget()
 }
 
+/** 访客模式深链目标：仅 http/https 的提问箱/投票链接；其他链接返回 null（交给浏览器）。 */
+data class VisitorLinkTarget(
+    val server: String,
+    val domain: String = "",
+    val questionId: Long? = null,
+    val questionToken: String = "",
+    val voteToken: String = "",
+)
+
+/**
+ * 把任意外部提问箱链接转换为「访客模式」目标。
+ *
+ * - `/_/{domain}[/{questionId}]?t=token` → 访客提问箱/单题（token 用于私密或未回答的自己的提问）
+ * - `/vote/{token}` → 访客投票
+ * - 其他路径或非 http(s) 链接 → null
+ *
+ * 这里不做「是否已登录该箱主」的判断：调用方先尝试箱主模式，未命中同一箱主的设备密钥时再用它。
+ */
+internal fun visitorLinkFor(rawUrl: String): VisitorLinkTarget? {
+    val trimmed = rawUrl.trim()
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    if (uri.host.isNullOrBlank() || uri.userInfo != null) return null
+    val link = parseBoxLink(trimmed)
+    if (link.domain.isNotBlank()) {
+        val token = uri.rawQuery.orEmpty()
+            .split('&')
+            .firstOrNull { it.startsWith("t=") }
+            ?.substring(2)
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            .orEmpty()
+        return VisitorLinkTarget(
+            server = "$scheme://${uri.rawAuthority}",
+            domain = link.domain,
+            questionId = link.questionId,
+            questionToken = token,
+        )
+    }
+    if (link.voteToken.isNotBlank()) {
+        return VisitorLinkTarget(server = "$scheme://${uri.rawAuthority}", voteToken = link.voteToken)
+    }
+    return null
+}
+
 /** KeyFile.target 若为 /_/{domain}（旧版/手工导入的密钥文件）则返回 domain，否则返回 null。 */
 internal fun boxDomainOfProfile(key: KeyFile): String? {
     val target = key.target.trim()

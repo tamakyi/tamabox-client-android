@@ -122,6 +122,9 @@ fun TamaBoxApp(controller: AppController) {
                 is Screen.VoteEdit -> VoteEditScreen(controller, s.id)
                 is Screen.Insights -> InsightsScreen(controller)
                 is Screen.Settings -> SettingsScreen(controller)
+                is Screen.VisitorBox -> VisitorBoxScreen(controller, s)
+                is Screen.VisitorQuestion -> VisitorQuestionScreen(controller, s)
+                is Screen.VisitorVote -> VisitorVoteScreen(controller, s)
                 is Screen.Scan -> ScanScreen(controller, s.server)
                 is Screen.ShareAsk -> ShareAskScreen(controller, s)
                 is Screen.QrScanner -> QrScannerScreen(

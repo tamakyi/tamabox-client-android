@@ -65,4 +65,35 @@ class DeepLinkTest {
         assertNull(stuck)
         assertEquals(2, calls)
     }
+
+    @Test
+    fun visitorLinkKeepsServerDomainQuestionAndToken() {
+        val q = visitorLinkFor("https://box.example.com/_/Alice/42?t=tok_secret&from=x")
+        assertNotNull(q)
+        assertEquals("https://box.example.com", q?.server)
+        assertEquals("alice", q?.domain)
+        assertEquals(42L, q?.questionId)
+        assertEquals("tok_secret", q?.questionToken)
+
+        val box = visitorLinkFor("https://box.example.com:8443/_/bob")
+        assertEquals("https://box.example.com:8443", box?.server)
+        assertEquals("bob", box?.domain)
+        assertNull(box?.questionId)
+        assertEquals("", box?.questionToken)
+
+        val vote = visitorLinkFor("https://box.example.com/vote/tok123")
+        assertEquals("https://box.example.com", vote?.server)
+        assertEquals("tok123", vote?.voteToken)
+        assertEquals("", vote?.domain)
+    }
+
+    @Test
+    fun visitorLinkRejectsNonBoxAndUnsafeUrls() {
+        assertNull(visitorLinkFor("https://box.example.com/"))
+        assertNull(visitorLinkFor("https://box.example.com/explore"))
+        assertNull(visitorLinkFor("javascript:alert(1)"))
+        assertNull(visitorLinkFor("file:///etc/passwd"))
+        assertNull(visitorLinkFor("https://user:pass@box.example.com/_/alice/1"))
+        assertNull(visitorLinkFor("not a url"))
+    }
 }

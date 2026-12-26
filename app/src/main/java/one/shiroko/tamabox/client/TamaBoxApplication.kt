@@ -9,6 +9,7 @@ import one.shiroko.tamabox.client.core.ClientApi
 import one.shiroko.tamabox.client.core.Prefs
 import one.shiroko.tamabox.client.core.PrefsBaselineStore
 import one.shiroko.tamabox.client.core.ProfileManager
+import one.shiroko.tamabox.client.core.VisitorApi
 import one.shiroko.tamabox.client.service.Notifications
 import one.shiroko.tamabox.client.ui.ImageStore
 import okhttp3.OkHttpClient
@@ -21,6 +22,8 @@ class TamaBoxApplication : Application() {
     lateinit var api: ApiClient
         private set
     lateinit var clientApi: ClientApi
+        private set
+    lateinit var visitorApi: VisitorApi
         private set
     lateinit var http: OkHttpClient
         private set
@@ -40,6 +43,7 @@ class TamaBoxApplication : Application() {
             sharedHttp = http,
         )
         clientApi = ClientApi(ClientInfo.userAgent(), http)
+        visitorApi = VisitorApi(this, ClientInfo.userAgent(), http)
         baselines = PrefsBaselineStore(this)
         Notifications.createChannels(this)
     }

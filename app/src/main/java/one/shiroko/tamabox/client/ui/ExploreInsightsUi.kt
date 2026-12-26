@@ -219,7 +219,7 @@ private fun ExploreUserCard(c: AppController, server: String, user: ExploreUser)
     TCard(
         onClick = {
             if (user.domain.isNotBlank()) {
-                c.openExternal(Uri.parse(server.trimEnd('/') + "/_/" + Uri.encode(user.domain)))
+                c.openBoxFromApp(server, user.domain)
             }
         },
         contentPadding = PaddingValues(12.dp),
@@ -268,7 +268,7 @@ private fun ExploreVoteCard(c: AppController, server: String, vote: ExploreVote)
         else -> ""
     }
     TCard(
-        onClick = { if (path.isNotBlank()) c.openExternal(Uri.parse(resolveUrl(server, path))) },
+        onClick = { if (path.isNotBlank()) c.openVoteFromApp(server, path) },
         contentPadding = PaddingValues(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -67,7 +67,7 @@ app/src/main/java/one/shiroko/tamabox/client/
 - **私聊**：会话分页与未读状态（已拉黑/已关闭/消息数），消息页气泡展示文本与图片，发送文本/单图，拉黑/取消拉黑，删除会话。
 - **投票管理**：状态筛选与分页；新建/编辑（单选/多选/评分/排序/表单，可见范围、投票人范围、结果公开时机、
   自定义补充、收集上限、起止时间、选项、表单字段）；发布、结束、删除、查看结果、导出 CSV 到下载目录。
-- **探索**：搜索箱主/标签、最新/最早排序、分页、热门标签、推荐箱主「换一批」；点击箱主或公开投票交给系统浏览器打开。
+- **探索**：搜索箱主/标签、最新/最早排序、分页、热门标签、推荐箱主「换一批」；点击其他箱主或公开投票在原生访客模式打开。
 - **数据洞察**：今日/7 天/30 天/累计的浏览/访客/提问/回答与环比、处理漏斗、关键比率、30 天趋势、24 小时时段、服务端结论。
 - **账号与站点设置**：名称、介绍、语言、邮件通知、Telegram Chat ID、站点主题；私聊上限；
   提问/私聊/投票功能启用与收集上限、重置计数；审核严格度、防骚扰（仅注册用户提问）、屏蔽词、页面/提问密码、标签与首页展示；
@@ -80,13 +80,20 @@ app/src/main/java/one/shiroko/tamabox/client/
   不再提供内嵌网页登录。
 - **系统分享提问**：分享文字/图片到客户端，选择站点后复制文字到剪贴板（图片压缩至 ≤1600px JPEG 并保存到下载目录），
   用系统浏览器打开该站点公开提问页，由浏览器粘贴提交；客户端内不加载网页。
+- **访客模式（无需登录/设备密钥）**：App Links 或 `tamabox://open?url=...` 指向他人的提问箱时，不再提示「尚未在本客户端登录」或跳回引导页，而是进入原生访客页：
+  查看箱主资料、公开已回答问题（置顶优先、分页、Markdown 回答与单图）、公开投票（五种题型、结果可见性）以及提问/追问。
+  支持页面访问密码、提问密码、匿名提问（可选单图与回执邮箱）、匿名投票（本地匿名指纹防重）、举报；
+  验证码可用站点配置的 `math` 或 `altcha` 在原生界面完成，`recaptcha`/`turnstile`/`gocaptcha`/`goslide` 等仅网页可完成的类型会保持只读并提供「在浏览器中打开」。
+  匿名提问 token 仅保存在本机应用私有目录，用于回看自己的私密/未回答提问与继续追问；匿名 Cookie 独立持久化，与箱主设备密钥隔离。
 - **深链直达**：`tamabox://open?url=...`、App Links `https://<host>/_/{domain}/{questionId}` 与 `/vote/{token}`
-  在已登录站点内原生直达题目/投票；未登录站点给引导提示。通知点击按 `profile_id + target_url` 切站点并直达题目。
+  匹配到本机同一箱主的设备密钥时走箱主原生页面；匹配不到时自动进入访客模式（提问箱/单题/投票）；只有非提问箱链接才交给外部浏览器。
+  通知点击按 `profile_id + target_url` 切站点并直达题目。
 - **通知**：SSE 优先（Bearer + Last-Event-ID）、失败降级 10 秒轮询与指数退避重连；每站点独立通知渠道、
   锁屏隐私、通知点击直达；前台服务 + WorkManager 15 分钟兜底（与 SSE 共用基线，按题目 ID 去重）。
 - **安全与系统适配**：Keystore AES-256-GCM 保存多站点密钥；应用锁；FLAG_SECURE；Android 15+ edge-to-edge 避让；
   Android 13+ 通知权限请求；Android 9 及以下导出文件写入应用专属下载目录。
-- **单元测试**：密钥解析/地址校验、多站点存储与 v1 迁移、更新包校验、二维码解码、导出文件名清洗与投票结果格式化（21 个，`testDebugUnitTest` 通过）。
+- **单元测试**：密钥解析/地址校验、多站点存储与 v1 迁移、更新包校验、二维码解码、导出文件名清洗、投票结果格式化，
+  以及访客深链路由、math/ALTCHA 验证码求解、访客 API 解析与访客投票提交载荷（`testDebugUnitTest` 通过）。
 
 ## 界面与交互（1.0.2 起重设计）
 
@@ -157,6 +164,8 @@ KEYSTORE_PASSWORD='...' KEY_PASSWORD='...' KEY_ALIAS='tamabox' \
   `/client-keys`、`/settings/totp/*`、`/settings/deactivate`。
 - 洞察：`GET /api/v1/client/insights`；探索：公开接口 `GET /api/v1/explore`、`/api/v1/explore/random`。
 - 通知与更新：`/api/v1/client/notifications`、`/notifications/stream`、`/api/v1/client/version?platform=android`。
+- 访客模式：`/api/v1/visitor/boxes/{domain}`（主页/问题分页/解锁/提问/追问/举报）、`/api/v1/visitor/votes/{token}`（详情/提交），
+  匿名会话复用 `/api/captcha/generate` 与 `/api/captcha/altcha/challenge`；所有公开内容规则与网页公开页同源。
 - 服务端 `[client]` 段的版本、下载地址、校验地址与 App Links 指纹配置与桌面端共用；客户端 UA 为
   `TamaBoxClient/<version> (Android <release>; <model>)`。
 
