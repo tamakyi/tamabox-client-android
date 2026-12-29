@@ -67,7 +67,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -117,32 +116,33 @@ fun TamaBoxApp(controller: AppController) {
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)),
         ) {
-            when (s) {
-                is Screen.Onboarding -> OnboardingScreen(controller)
-                is Screen.Main -> MainScaffold(controller)
-                is Screen.QuestionDetail -> QuestionDetailScreen(controller, s.id)
-                is Screen.ChatDetail -> ChatDetailScreen(controller)
-                is Screen.VoteDetail -> VoteDetailScreen(controller)
-                is Screen.VoteEdit -> VoteEditScreen(controller, s.id)
-                is Screen.Insights -> InsightsScreen(controller)
-                is Screen.Settings -> SettingsScreen(controller)
-                is Screen.VisitorBox -> VisitorBoxScreen(controller, s)
-                is Screen.VisitorQuestion -> VisitorQuestionScreen(controller, s)
-                is Screen.VisitorVote -> VisitorVoteScreen(controller, s)
-                is Screen.Scan -> ScanScreen(controller, s.server)
-                is Screen.ShareAsk -> ShareAskScreen(controller, s)
-                is Screen.QrScanner -> QrScannerScreen(
-                    onScanned = { controller.onQrScanned(it) },
-                    onClose = { controller.closeQrScanner() },
-                )
-            }
-            if (controller.locked) {
-                LockScreen(controller)
-            }
+            // 强制更新/应用锁生效时不再组合底层页面：既避免底层控件接收触摸，也避免用
+            // 全屏 pointerInput 吞事件（那会连带把页面内按钮的 MOVE 事件消费掉，真机点击失效）。
             if (forceUpdate) {
                 ForceUpdateScreen(controller)
+            } else if (controller.locked) {
+                LockScreen(controller)
             } else {
-                if (!controller.locked) ImageViewerHost()
+                when (s) {
+                    is Screen.Onboarding -> OnboardingScreen(controller)
+                    is Screen.Main -> MainScaffold(controller)
+                    is Screen.QuestionDetail -> QuestionDetailScreen(controller, s.id)
+                    is Screen.ChatDetail -> ChatDetailScreen(controller)
+                    is Screen.VoteDetail -> VoteDetailScreen(controller)
+                    is Screen.VoteEdit -> VoteEditScreen(controller, s.id)
+                    is Screen.Insights -> InsightsScreen(controller)
+                    is Screen.Settings -> SettingsScreen(controller)
+                    is Screen.VisitorBox -> VisitorBoxScreen(controller, s)
+                    is Screen.VisitorQuestion -> VisitorQuestionScreen(controller, s)
+                    is Screen.VisitorVote -> VisitorVoteScreen(controller, s)
+                    is Screen.Scan -> ScanScreen(controller, s.server)
+                    is Screen.ShareAsk -> ShareAskScreen(controller, s)
+                    is Screen.QrScanner -> QrScannerScreen(
+                        onScanned = { controller.onQrScanned(it) },
+                        onClose = { controller.closeQrScanner() },
+                    )
+                }
+                ImageViewerHost()
                 controller.editConflictPrompt?.let { prompt ->
                     AlertDialog(
                         onDismissRequest = { controller.dismissEditConflict() },
@@ -191,14 +191,7 @@ private fun ForceUpdateScreen(c: AppController) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        awaitPointerEvent().changes.forEach { it.consume() }
-                    }
-                }
-            },
+            .background(MaterialTheme.colorScheme.background),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -363,14 +356,7 @@ private fun LockScreen(c: AppController) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        awaitPointerEvent().changes.forEach { it.consume() }
-                    }
-                }
-            },
+            .background(MaterialTheme.colorScheme.background),
         contentAlignment = Alignment.Center,
     ) {
         Column(
