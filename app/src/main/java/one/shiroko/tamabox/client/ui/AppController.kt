@@ -1077,18 +1077,30 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             }
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: "image.jpg"
         val mime = resolver.getType(uri) ?: "image/jpeg"
-        // 上传前复用分享流程的压缩（≤1600px / JPEG85），12MB 原图典型降至几百 KB。
+        // GIF 保留原图交由服务端转动画 WebP：Bitmap 只能编码静态帧，客户端转码会丢动画。
+        if (mime.equals("image/gif", ignoreCase = true) || name.endsWith(".gif", ignoreCase = true)) {
+            val bytes = readLimitedBytes(uri, 12L * 1024 * 1024)
+            if (bytes.isEmpty()) throw ApiException("选择的图片为空")
+            return UploadImage(name, mime, bytes)
+        }
+        // 上传前压成 ≤1600px 的 WebP（质量 80，与服务端 GeneralEncodeSpec 对齐），
+        // 服务端看到合规 WebP 会直接透传，不再二次编码。
+        val originalSize = runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+        }.getOrNull() ?: -1L
         val compressed = compressImage(uri)
-        if (compressed != null && compressed.isNotEmpty() && compressed.size <= 12 * 1024 * 1024) {
+        if (compressed != null && compressed.isNotEmpty() &&
+            compressed.size <= 12 * 1024 * 1024 &&
+            (originalSize <= 0 || compressed.size < originalSize)) {
             val base = name.substringBeforeLast('.', name).ifBlank { "image" }
-            return UploadImage("$base.jpg", "image/jpeg", compressed)
+            return UploadImage("$base.webp", "image/webp", compressed)
         }
         val bytes = readLimitedBytes(uri, 12L * 1024 * 1024)
         if (bytes.isEmpty()) throw ApiException("选择的图片为空")
         return UploadImage(name, mime, bytes)
     }
 
-    /** 访客提问同样复用箱主回答的图片压缩逻辑（≤1600px JPEG85），避免原图直传。 */
+    /** 访客提问同样复用箱主回答的图片压缩逻辑（≤1600px WebP80），避免原图直传。 */
     fun readUploadImage(uri: Uri): UploadImage = readImage(uri)
 
     /** 边读边限制大小，避免选择超大文件时先 readBytes() 占用大量内存。 */
@@ -2792,8 +2804,9 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
                 val bytes = withContext(Dispatchers.IO) { compressImage(imageUri) }
                 busy = false
                 if (bytes != null) {
+                    val shareBase = imageName.substringBeforeLast('.', imageName).ifBlank { "tamabox-share" }
                     imageSaved = withContext(Dispatchers.IO) {
-                        ExportFiles.save(context, imageName.ifBlank { "tamabox-share.jpg" }, "image/jpeg", bytes)
+                        ExportFiles.save(context, "$shareBase.webp", "image/webp", bytes)
                     }
                 }
                 if (imageSaved == null) {
@@ -2830,7 +2843,8 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
         }
     }
 
-    /** 把分享图片压缩为 ≤1600px 的 JPEG 字节（保留 EXIF 旋转方向）。 */
+    /** 把分享图片压缩为 ≤1600px 的 WebP 字节（保留 EXIF 旋转方向）。 */
+    @Suppress("DEPRECATION")
     private fun compressImage(uri: Uri): ByteArray? = runCatching {
         val resolver = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -2860,7 +2874,12 @@ class AppController(private val context: Context, private val skipAutoOpen: Bool
             bmp = rotated
         }
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            Bitmap.CompressFormat.WEBP
+        }
+        bmp.compress(format, 80, out)
         bmp.recycle()
         out.toByteArray()
     }.getOrNull()
