@@ -56,10 +56,13 @@ jobs:
             echo "::error::版本号格式无效：$VERSION（标签应形如 v1.2.3）"
             exit 1
           fi
-          IFS='.' read -r MAJOR MINOR PATCH_REST <<< "$VERSION"
-          PATCH="${PATCH_REST%%[!0-9]*}"
-          PATCH="${PATCH:-0}"
-          CODE=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
+          IFS='.' read -r -a PARTS <<< "$VERSION"
+          MAJOR="${PARTS[0]}"
+          # 本项目四段版本号（如 1.0.4.10）用最后一段作为递增序号，与 build.gradle.kts 的本地默认值保持一致。
+          LAST="${PARTS[${#PARTS[@]}-1]}"
+          LAST="${LAST%%[!0-9]*}"
+          LAST="${LAST:-0}"
+          CODE=$((10#$MAJOR * 10000 + 10#$LAST))
           if [ "$CODE" -lt 1 ]; then CODE=1; fi
           echo "version_name=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
